@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { Capacitor } from '@capacitor/core';
 import { BreweryModelId, BreweryModelSpec, UserBrewery } from '../types/breweryDevice';
 import { UniholicProbeResult } from '../types/uniholic';
+import { isAndroidNative, nativeLocalHttpRequest } from './nativeBridge';
 
 /**
  * Каталог пивоварен с Wi-Fi модулями на рынке РФ:
@@ -558,8 +560,56 @@ export async function probeBreweryConnection(
 
   const spec = getBreweryModelSpec(brewery.modelId);
   const port = brewery.port || spec.defaultPort || 80;
-  const targetUrl = `http://${cleanHost}:${port}${spec.endpoints.status || '/'}`;
+  const statusPath = spec.endpoints.status || '/';
+  const targetUrl = `http://${cleanHost}:${port}${statusPath}`;
+  const rootUrl = `http://${cleanHost}:${port}/`;
 
+  // 1. В Android APK используем нативный Wi-Fi-привязанный HTTP-мост (обходит Mixed Content, CORS и маршрутизацию через 4G/LTE)
+  if (isAndroidNative()) {
+    const nativeStatus = await nativeLocalHttpRequest(targetUrl, { method: 'GET', timeoutMs });
+    if (nativeStatus) {
+      if (nativeStatus.success) {
+        return {
+          success: true,
+          pingMs: Math.max(5, nativeStatus.pingMs ?? 15),
+          statusCode: nativeStatus.statusCode || 200,
+          timestamp
+        };
+      }
+
+      if (targetUrl !== rootUrl) {
+        const nativeRoot = await nativeLocalHttpRequest(rootUrl, {
+          method: 'GET',
+          timeoutMs: Math.min(timeoutMs, 2500)
+        });
+        if (nativeRoot?.success) {
+          return {
+            success: true,
+            pingMs: Math.max(5, nativeRoot.pingMs ?? 15),
+            statusCode: nativeRoot.statusCode || 200,
+            timestamp
+          };
+        }
+      }
+
+      const wifiHint =
+        nativeStatus.usedWifiNetwork === false
+          ? ` Смартфон сейчас не подключен к Wi-Fi сети «${brewery.ssid || spec.phoneConnectionGuide.apSsid}».`
+          : ` Убедитесь, что смартфон подключен к Wi-Fi «${brewery.ssid || spec.phoneConnectionGuide.apSsid}» (нажмите «Оставаться подключенным» без интернета) и при необходимости временно отключите мобильные данные.`;
+
+      return {
+        success: false,
+        failureReason: nativeStatus.failureReason || 'unreachable',
+        error:
+          nativeStatus.failureReason === 'timeout'
+            ? `Превышено время ожидания ответа (${(timeoutMs / 1000).toFixed(1)} сек) от «${brewery.name}» (${cleanHost}:${port}).${wifiHint}`
+            : `Не удалось связаться с пивоварней «${brewery.name}» (${cleanHost}:${port}).${wifiHint}`,
+        timestamp
+      };
+    }
+  }
+
+  // 2. Web / iOS или старая APK-оболочка: стандартный fetch
   const startTime = performance.now();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -580,10 +630,10 @@ export async function probeBreweryConnection(
       statusCode: res.status || 200,
       timestamp
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     clearTimeout(timeoutId);
 
-    if (err.name === 'AbortError') {
+    if (err instanceof Error && err.name === 'AbortError') {
       return {
         success: false,
         failureReason: 'timeout',
@@ -596,7 +646,7 @@ export async function probeBreweryConnection(
     try {
       const pingController = new AbortController();
       const pingTimeout = setTimeout(() => pingController.abort(), 2000);
-      const rootRes = await fetch(`http://${cleanHost}:${port}/`, {
+      const rootRes = await fetch(rootUrl, {
         method: 'GET',
         mode: 'no-cors',
         cache: 'no-cache',
@@ -611,7 +661,9 @@ export async function probeBreweryConnection(
         timestamp
       };
     } catch {
+      const isNativeApp = Capacitor.isNativePlatform();
       const isMixedContent =
+        !isNativeApp &&
         typeof window !== 'undefined' &&
         window.location.protocol === 'https:' &&
         cleanHost.startsWith('192.168.');
@@ -619,7 +671,7 @@ export async function probeBreweryConnection(
       const failureReason = isMixedContent ? 'mixed_content' : 'unreachable';
       const errorMsg = isMixedContent
         ? `Браузер блокирует прямой HTTP запрос к локальному IP ${cleanHost} из защищенной HTTPS сессии. В Android APK приложении «МастерВарка» ограничение снято. Либо откройте http://${cleanHost}:${port} в браузере напрямую.`
-        : `Не удалось связаться с пивоварней «${brewery.name}» по адресу ${cleanHost}:${port}. Убедитесь, что смартфон подключен к Wi-Fi сети «${spec.phoneConnectionGuide.apSsid}».`;
+        : `Не удалось связаться с пивоварней «${brewery.name}» по адресу ${cleanHost}:${port}. Убедитесь, что смартфон подключен к Wi-Fi сети «${brewery.ssid || spec.phoneConnectionGuide.apSsid}» (при запросе Android выберите «Оставаться подключенным» без интернета).`;
 
       return {
         success: false,

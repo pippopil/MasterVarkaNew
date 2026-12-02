@@ -53,6 +53,13 @@ interface MasterVarkaNativePluginInterface {
   vibrateHaptic(options?: {
     durationMs?: number;
   }): Promise<{ success: boolean }>;
+  localHttpRequest(options: {
+    url: string;
+    method?: string;
+    timeoutMs?: number;
+    body?: string;
+    contentType?: string;
+  }): Promise<NativeLocalHttpResult>;
   addListener(
     eventName: 'bleHydrometerData',
     listenerFunc: (data: BleHydrometerReading) => void
@@ -61,6 +68,16 @@ interface MasterVarkaNativePluginInterface {
     eventName: 'bleScanError',
     listenerFunc: (error: { message?: string }) => void
   ): Promise<PluginListenerHandle>;
+}
+
+export interface NativeLocalHttpResult {
+  success: boolean;
+  statusCode?: number;
+  pingMs?: number;
+  body?: string;
+  usedWifiNetwork?: boolean;
+  failureReason?: 'timeout' | 'unreachable';
+  error?: string;
 }
 
 const MasterVarkaNative = registerPlugin<MasterVarkaNativePluginInterface>('MasterVarkaNative');
@@ -328,5 +345,46 @@ export async function triggerHapticFeedback(durationMs = 80): Promise<void> {
     try {
       navigator.vibrate(durationMs);
     } catch {}
+  }
+}
+
+/**
+ * Нативный HTTP-запрос к локальной автоматике пивоварни (Android APK).
+ * Принудительно использует Wi-Fi интерфейс (даже при включённых мобильных данных)
+ * и полностью обходит Mixed Content / CORS ограничения WebView.
+ * В браузере и на iOS возвращает null (вызывающий код использует стандартный fetch).
+ */
+export async function nativeLocalHttpRequest(
+  url: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PUT' | 'PATCH';
+    timeoutMs?: number;
+    body?: string;
+    contentType?: string;
+  } = {}
+): Promise<NativeLocalHttpResult | null> {
+  if (!isAndroidNative()) {
+    return null;
+  }
+
+  try {
+    return await MasterVarkaNative.localHttpRequest({
+      url,
+      method: options.method || 'GET',
+      timeoutMs: options.timeoutMs ?? 3500,
+      body: options.body,
+      contentType: options.contentType
+    });
+  } catch (e: unknown) {
+    // Если плагин в старой оболочке ещё не содержит localHttpRequest, возвращаем null для fallback на fetch
+    const message = e instanceof Error ? e.message : String(e);
+    if (message.toLowerCase().includes('not implemented') || message.toLowerCase().includes('unimplemented')) {
+      return null;
+    }
+    return {
+      success: false,
+      failureReason: 'unreachable',
+      error: message
+    };
   }
 }

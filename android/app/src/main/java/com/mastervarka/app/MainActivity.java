@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.webkit.DownloadListener;
 import android.webkit.URLUtil;
+import android.webkit.WebSettings;
 import android.widget.Toast;
 import com.getcapacitor.BridgeActivity;
 import com.mastervarka.app.plugins.MasterVarkaNativePlugin;
@@ -20,6 +21,10 @@ public class MainActivity extends BridgeActivity {
 
         try {
             if (this.bridge != null && this.bridge.getWebView() != null) {
+                WebSettings webSettings = this.bridge.getWebView().getSettings();
+                if (webSettings != null) {
+                    webSettings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                }
                 this.bridge.getWebView().setDownloadListener(new DownloadListener() {
                     @Override
                     public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {

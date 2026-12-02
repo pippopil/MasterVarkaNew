@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { Capacitor } from '@capacitor/core';
 import { Recipe } from '../types/brewing';
 import {
   UniholicDeviceInfo,
@@ -15,6 +16,7 @@ import {
   UniholicTroubleshootStep,
   UniholicConnectionStatus
 } from '../types/uniholic';
+import { isAndroidNative, nativeLocalHttpRequest } from './nativeBridge';
 
 export const DEFAULT_UNIHOLIC_DEVICE: UniholicDeviceInfo = {
   model: 'Uniholic',
@@ -247,9 +249,53 @@ export async function probeUniholicConnection(
     };
   }
 
-  const startTime = performance.now();
   const url = `http://${cleanIp}`;
 
+  // 1. В Android APK используем нативный Wi-Fi-привязанный HTTP-мост (обходит Mixed Content, CORS и 4G/LTE маршрутизацию)
+  if (isAndroidNative()) {
+    const nativeStatus = await nativeLocalHttpRequest(`${url}/status`, { method: 'GET', timeoutMs });
+    if (nativeStatus) {
+      if (nativeStatus.success) {
+        return {
+          success: true,
+          pingMs: Math.max(5, nativeStatus.pingMs ?? 15),
+          statusCode: nativeStatus.statusCode || 200,
+          timestamp
+        };
+      }
+
+      const nativeRoot = await nativeLocalHttpRequest(`${url}/`, {
+        method: 'GET',
+        timeoutMs: Math.min(timeoutMs, 2500)
+      });
+      if (nativeRoot?.success) {
+        return {
+          success: true,
+          pingMs: Math.max(5, nativeRoot.pingMs ?? 15),
+          statusCode: nativeRoot.statusCode || 200,
+          timestamp
+        };
+      }
+
+      const wifiHint =
+        nativeStatus.usedWifiNetwork === false
+          ? ' Смартфон сейчас не подключен к Wi-Fi сети «Uniholic».'
+          : ' Убедитесь, что смартфон подключен к Wi-Fi «Uniholic» (нажмите «Оставаться подключенным» без интернета) и при необходимости временно отключите мобильные данные.';
+
+      return {
+        success: false,
+        failureReason: nativeStatus.failureReason || 'unreachable',
+        error:
+          nativeStatus.failureReason === 'timeout'
+            ? `Превышено время ожидания ответа (${(timeoutMs / 1000).toFixed(1)} сек) от блока ${cleanIp}.${wifiHint}`
+            : `Не удалось связаться с блоком по адресу ${cleanIp}.${wifiHint}`,
+        timestamp
+      };
+    }
+  }
+
+  // 2. Web / iOS или старая оболочка APK: стандартный fetch
+  const startTime = performance.now();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -270,10 +316,10 @@ export async function probeUniholicConnection(
       statusCode: response.status || 200,
       timestamp
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     clearTimeout(timeoutId);
 
-    if (err.name === 'AbortError') {
+    if (err instanceof Error && err.name === 'AbortError') {
       return {
         success: false,
         failureReason: 'timeout',
@@ -301,7 +347,9 @@ export async function probeUniholicConnection(
         timestamp
       };
     } catch {
+      const isNativeApp = Capacitor.isNativePlatform();
       const isMixedContent =
+        !isNativeApp &&
         typeof window !== 'undefined' &&
         window.location.protocol === 'https:' &&
         cleanIp.startsWith('192.168.');
@@ -309,7 +357,7 @@ export async function probeUniholicConnection(
       const failureReason = isMixedContent ? 'mixed_content' : 'unreachable';
       const errorMsg = isMixedContent
         ? `Браузер блокирует прямое HTTP-подключение к локальному IP ${cleanIp} из HTTPS веб-сессии. В Android APK приложении «МастерВарка» ограничение снято. Также можно открыть http://${cleanIp} в браузере напрямую.`
-        : `Не удалось связаться с блоком по адресу ${cleanIp}. Убедитесь, что ваш смартфон/ПК подключен к Wi-Fi сети «Uniholic».`;
+        : `Не удалось связаться с блоком по адресу ${cleanIp}. Убедитесь, что ваш смартфон/ПК подключен к Wi-Fi сети «Uniholic» (при запросе Android выберите «Оставаться подключенным» без интернета).`;
 
       return {
         success: false,

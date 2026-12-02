@@ -7,7 +7,8 @@ import {
   cancelExactBrewAlarm,
   startHydrometerScan,
   stopHydrometerScan,
-  triggerHapticFeedback
+  triggerHapticFeedback,
+  nativeLocalHttpRequest
 } from '../src/services/nativeBridge';
 
 describe('NativeBridge: Density Math (SG & Plato conversions)', () => {
@@ -86,5 +87,10 @@ describe('NativeBridge: Hardware status & web fallback', () => {
     expect(readings[0].type).toBe('simulation');
 
     await stopHydrometerScan();
+  });
+
+  it('returns null from nativeLocalHttpRequest in web environment so callers fall back to fetch', async () => {
+    const res = await nativeLocalHttpRequest('http://192.168.4.1:80/status');
+    expect(res).toBeNull();
   });
 });

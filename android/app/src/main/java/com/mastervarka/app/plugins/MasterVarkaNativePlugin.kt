@@ -12,6 +12,9 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
@@ -24,6 +27,16 @@ import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.ConnectException
+import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.UnknownHostException
+import java.util.concurrent.Executors
 
 @CapacitorPlugin(name = "MasterVarkaNative")
 class MasterVarkaNativePlugin : Plugin() {
@@ -31,6 +44,7 @@ class MasterVarkaNativePlugin : Plugin() {
     private var bleScanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
     private var isScanningBle = false
+    private val httpExecutor = Executors.newCachedThreadPool()
 
     @PluginMethod
     fun getHardwareStatus(call: PluginCall) {
@@ -283,12 +297,206 @@ class MasterVarkaNativePlugin : Plugin() {
         }
     }
 
+    private fun isAllowedLocalHost(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase()
+        if (host.isEmpty()) return false
+        if (host == "localhost" || host.endsWith(".local") || host.endsWith(".lan")) return true
+        if (host.startsWith("192.168.") || host.startsWith("10.") || host.startsWith("127.") || host.startsWith("169.254.")) {
+            return true
+        }
+        val parts = host.split(".")
+        if (parts.size == 4 && parts[0] == "172") {
+            val second = parts[1].toIntOrNull()
+            if (second != null && second in 16..31) return true
+        }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun findWifiNetwork(context: Context): Network? {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        val networks = try {
+            cm.allNetworks
+        } catch (_: Exception) {
+            emptyArray()
+        }
+
+        var validatedWifi: Network? = null
+        var unvalidatedWifi: Network? = null
+
+        for (network in networks) {
+            val caps = try {
+                cm.getNetworkCapabilities(network)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (!isValidated) {
+                    // Точка доступа ESP8266/ESP32 (Uniholic 192.168.4.1) не имеет доступа в интернет -> приоритет!
+                    unvalidatedWifi = network
+                } else {
+                    validatedWifi = network
+                }
+            }
+        }
+
+        if (unvalidatedWifi != null) return unvalidatedWifi
+        if (validatedWifi != null) return validatedWifi
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val active = cm.activeNetwork
+            val caps = active?.let { cm.getNetworkCapabilities(it) }
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                return active
+            }
+        }
+        return null
+    }
+
+    /**
+     * Нативный HTTP-запрос к локальному Wi-Fi контроллеру пивоварни (192.168.4.1 и др.).
+     * Принудительно привязывает сокет к Wi-Fi интерфейсу (даже при включенных мобильных данных
+     * и отсутствии интернета на точке доступа пивоварни) и полностью обходит Mixed Content / CORS WebView.
+     */
+    @PluginMethod
+    fun localHttpRequest(call: PluginCall) {
+        val context = context ?: return call.reject("No Android context")
+        val urlString = call.getString("url")?.trim() ?: return call.reject("Missing url")
+        val method = (call.getString("method") ?: "GET").uppercase()
+        val timeoutMs = (call.getInt("timeoutMs") ?: 3500).coerceIn(500, 15000)
+        val requestBody = call.getString("body")
+        val contentType = call.getString("contentType") ?: "application/json; charset=utf-8"
+
+        val parsedUrl = try {
+            URL(urlString)
+        } catch (e: Exception) {
+            return call.reject("Invalid URL: ${e.message}")
+        }
+
+        val protocol = parsedUrl.protocol.lowercase()
+        if (protocol != "http" && protocol != "https") {
+            return call.reject("Unsupported protocol: $protocol")
+        }
+
+        if (!isAllowedLocalHost(parsedUrl.host)) {
+            return call.reject("Host is not a local brewery address: ${parsedUrl.host}")
+        }
+
+        httpExecutor.execute {
+            val startNanos = System.nanoTime()
+            var connection: HttpURLConnection? = null
+            val wifiNetwork = findWifiNetwork(context)
+            var usedWifi = false
+
+            try {
+                connection = if (wifiNetwork != null) {
+                    usedWifi = true
+                    wifiNetwork.openConnection(parsedUrl) as HttpURLConnection
+                } else {
+                    parsedUrl.openConnection() as HttpURLConnection
+                }
+
+                connection.requestMethod = method
+                connection.connectTimeout = timeoutMs
+                connection.readTimeout = timeoutMs
+                connection.useCaches = false
+                connection.instanceFollowRedirects = true
+                connection.setRequestProperty("Accept", "*/*")
+                connection.setRequestProperty("Connection", "close")
+
+                if (requestBody != null && (method == "POST" || method == "PUT" || method == "PATCH")) {
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", contentType)
+                    OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+                        writer.write(requestBody)
+                        writer.flush()
+                    }
+                }
+
+                val statusCode = connection.responseCode
+                val durationMs = ((System.nanoTime() - startNanos) / 1_000_000L).toInt().coerceAtLeast(1)
+
+                val stream = try {
+                    if (statusCode in 200..399) connection.inputStream else connection.errorStream
+                } catch (_: Exception) {
+                    null
+                }
+
+                val bodyBuilder = StringBuilder()
+                if (stream != null) {
+                    BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                        val buffer = CharArray(1024)
+                        var totalRead = 0
+                        while (totalRead < 32768) {
+                            val read = reader.read(buffer)
+                            if (read <= 0) break
+                            bodyBuilder.append(buffer, 0, read)
+                            totalRead += read
+                        }
+                    }
+                }
+
+                val res = JSObject()
+                res.put("success", statusCode in 100..599)
+                res.put("statusCode", statusCode)
+                res.put("pingMs", durationMs)
+                res.put("body", bodyBuilder.toString())
+                res.put("usedWifiNetwork", usedWifi)
+                call.resolve(res)
+            } catch (e: SocketTimeoutException) {
+                val res = JSObject()
+                res.put("success", false)
+                res.put("failureReason", "timeout")
+                res.put("error", e.message ?: "Timeout")
+                res.put("usedWifiNetwork", usedWifi)
+                call.resolve(res)
+            } catch (e: ConnectException) {
+                val res = JSObject()
+                res.put("success", false)
+                res.put("failureReason", "unreachable")
+                res.put("error", e.message ?: "Connection refused")
+                res.put("usedWifiNetwork", usedWifi)
+                call.resolve(res)
+            } catch (e: NoRouteToHostException) {
+                val res = JSObject()
+                res.put("success", false)
+                res.put("failureReason", "unreachable")
+                res.put("error", e.message ?: "No route to host")
+                res.put("usedWifiNetwork", usedWifi)
+                call.resolve(res)
+            } catch (e: UnknownHostException) {
+                val res = JSObject()
+                res.put("success", false)
+                res.put("failureReason", "unreachable")
+                res.put("error", e.message ?: "Unknown host")
+                res.put("usedWifiNetwork", usedWifi)
+                call.resolve(res)
+            } catch (e: Exception) {
+                val res = JSObject()
+                res.put("success", false)
+                res.put("failureReason", "unreachable")
+                res.put("error", e.message ?: e.javaClass.simpleName)
+                res.put("usedWifiNetwork", usedWifi)
+                call.resolve(res)
+            } finally {
+                try {
+                    connection?.disconnect()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
     override fun handleOnDestroy() {
         super.handleOnDestroy()
         try {
             if (isScanningBle && bleScanner != null && scanCallback != null) {
                 bleScanner?.stopScan(scanCallback)
             }
+        } catch (_: Exception) {}
+        try {
+            httpExecutor.shutdownNow()
         } catch (_: Exception) {}
         isScanningBle = false
         scanCallback = null
