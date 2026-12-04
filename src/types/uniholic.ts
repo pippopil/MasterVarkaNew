@@ -9,6 +9,12 @@ export type UniholicConnectionStatus =
   | 'failed'
   | 'disconnected';
 
+export type TelemetryLinkState =
+  | 'telemetry_active'
+  | 'http_only_no_api'
+  | 'disconnected'
+  | 'simulator';
+
 export interface UniholicProbeResult {
   success: boolean;
   pingMs?: number;
@@ -46,6 +52,9 @@ export interface UniholicDeviceInfo {
   lastCheckedAt?: string;
   lastErrorMessage?: string;
   failureReason?: 'unreachable' | 'timeout' | 'mixed_content' | 'refused' | 'network_offline';
+  telemetryLinkState?: TelemetryLinkState;
+  detectedEndpoint?: string;
+  lastTelemetryAt?: string;
 }
 
 export interface UniholicBrewSettings {
@@ -108,4 +117,5 @@ export interface UniholicLiveTelemetry {
   loadedRecipeId?: string;
   loadedRecipeName?: string;
   activeAlert?: string | null;   // Текст текущего звукового оповещения (например "Внесите хмель Magnum (25г)!")
+  hasRealTelemetry?: boolean;    // true, если показания реально получены с датчика контроллера (а не заглушка)
 }
