@@ -114,4 +114,32 @@ describe('BeerXML Zod Schema & IndexedDB Protection', () => {
     expect(inDb.length).toBe(1);
     expect(inDb[0].id).toBe(valid.id);
   });
+
+  it('allows saving a recipe containing a newly added hop with 0 g weight', async () => {
+    const recipeWithZeroHop: Recipe = {
+      ...INITIAL_RECIPES[0],
+      id: 'recipe_zero_hop_test',
+      hops: [
+        ...INITIAL_RECIPES[0].hops,
+        {
+          id: 'hop_zero_1',
+          name: 'Citra',
+          weightG: 0,
+          alphaAcid: 12.5,
+          boilTimeMin: 15,
+          use: 'boil'
+        }
+      ]
+    };
+
+    const validation = validateRecipeWithZod(recipeWithZeroHop);
+    expect(validation.success).toBe(true);
+
+    const saved = await saveRecipeToDb(recipeWithZeroHop);
+    expect(saved).toBe(true);
+
+    const inDb = await getAllRecipesFromDb();
+    const found = inDb.find(r => r.id === 'recipe_zero_hop_test');
+    expect(found?.hops.some(h => h.name === 'Citra' && h.weightG === 0)).toBe(true);
+  });
 });

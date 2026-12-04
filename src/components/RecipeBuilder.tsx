@@ -203,6 +203,14 @@ export const RecipeBuilder: React.FC<Props> = ({
     updateGrain(grainId, { weightKg: nextWeight });
   };
 
+  // Шаговое изменение веса отдельного хмеля (+/- 5 г, допускается 0 г)
+  const handleNudgeSingleHop = (hopId: string, deltaG: number) => {
+    const hop = recipe.hops.find(h => h.id === hopId);
+    if (!hop) return;
+    const nextWeight = Math.max(0, Number((hop.weightG + deltaG).toFixed(1)));
+    updateHop(hopId, { weightG: nextWeight });
+  };
+
   const handleAutoBalanceRecipe = (target?: 'all' | 'grains' | 'hops') => {
     const isGrainsOnly = target === 'grains';
     const isHopsOnly = target === 'hops';
@@ -398,7 +406,7 @@ export const RecipeBuilder: React.FC<Props> = ({
     });
   };
 
-  // Добавление хмеля
+  // Добавление хмеля (граммовка изначально 0 — пользователь выставляет сам)
   const addHop = (template?: {
     name: string;
     alphaAcid?: number;
@@ -409,7 +417,7 @@ export const RecipeBuilder: React.FC<Props> = ({
       ? {
           id: `hop_${Date.now()}`,
           name: template.name,
-          weightG: 25,
+          weightG: 0,
           alphaAcid: template.alphaAcid ?? 5.0,
           boilTimeMin: 15,
           use: 'boil'
@@ -417,7 +425,7 @@ export const RecipeBuilder: React.FC<Props> = ({
       : {
           id: `hop_${Date.now()}`,
           name: 'Новый хмель',
-          weightG: 20,
+          weightG: 0,
           alphaAcid: 8.0,
           boilTimeMin: 60,
           use: 'boil'
@@ -1370,9 +1378,12 @@ export const RecipeBuilder: React.FC<Props> = ({
               </button>
             )}
 
-            {/* Поисковая строка добавления солода (мгновенная фильтрация по началу ввода букв) */}
+            {/* Кнопка «+ Добавить солод» с выпадающим списком сортов */}
             <IngredientSearchSelect
               type="grain"
+              triggerMode="button"
+              triggerLabel="Добавить солод"
+              dropdownAlign="right"
               onSelectGrain={(g) => {
                 addGrain({
                   name: g.name,
@@ -1385,7 +1396,6 @@ export const RecipeBuilder: React.FC<Props> = ({
               onCustomAdd={(customName) => {
                 addGrain(customName ? { name: customName, colorEbc: 4.0, potentialSg: 1.037, type: 'base' } : undefined);
               }}
-              className="w-full sm:w-64 md:w-72"
             />
 
             <button
@@ -1747,15 +1757,16 @@ export const RecipeBuilder: React.FC<Props> = ({
                       <span className="text-[11px] text-stone-400 max-w-md">
                         Все солода удалены. Найдите нужный солод в строке поиска ниже или создайте свой.
                       </span>
-                      <div className="w-full max-w-xs mt-1">
+                      <div className="mt-1">
                         <IngredientSearchSelect
                           type="grain"
+                          triggerMode="button"
+                          triggerLabel="Добавить солод"
                           onSelectGrain={(g) => addGrain(g)}
                           onCustomAdd={(customName) => {
                             addGrain(customName ? { name: customName, colorEbc: 4.0, potentialSg: 1.037, type: 'base' } : undefined);
                           }}
-                          placeholder="🔍 Найти солод (начните ввод)..."
-                          className="w-full"
+                          placeholder="🔍 Поиск солода в списке..."
                         />
                       </div>
                       <button
@@ -1957,6 +1968,27 @@ export const RecipeBuilder: React.FC<Props> = ({
             </tbody>
           </table>
         </div>
+
+        {/* Кнопка «+ Добавить солод» под таблицей (открывает список выбора) */}
+        <IngredientSearchSelect
+          type="grain"
+          triggerMode="button"
+          triggerVariant="dashed"
+          triggerLabel="Добавить солод"
+          onSelectGrain={(g) => {
+            addGrain({
+              name: g.name,
+              potentialSg: g.potentialSg,
+              colorEbc: g.colorEbc,
+              type: g.type,
+              group: g.group
+            });
+          }}
+          onCustomAdd={(customName) => {
+            addGrain(customName ? { name: customName, colorEbc: 4.0, potentialSg: 1.037, type: 'base' } : undefined);
+          }}
+          className="w-full"
+        />
       </div>
 
       {/* Секция 2: Водоподготовка и Температурные паузы затирания */}
@@ -2244,9 +2276,12 @@ export const RecipeBuilder: React.FC<Props> = ({
               </button>
             )}
 
-            {/* Поисковая строка добавления хмеля (мгновенная фильтрация по началу ввода букв) */}
+            {/* Кнопка «+ Добавить хмель» с выпадающим списком сортов */}
             <IngredientSearchSelect
               type="hop"
+              triggerMode="button"
+              triggerLabel="Добавить хмель"
+              dropdownAlign="right"
               onSelectHop={(h) => {
                 addHop({
                   name: h.name,
@@ -2258,7 +2293,6 @@ export const RecipeBuilder: React.FC<Props> = ({
               onCustomAdd={(customName) => {
                 addHop(customName ? { name: customName, alphaAcid: 4.5 } : undefined);
               }}
-              className="w-full sm:w-64 md:w-72"
             />
 
             <button
@@ -2293,7 +2327,7 @@ export const RecipeBuilder: React.FC<Props> = ({
             <thead>
               <tr className="border-b border-stone-200 dark:border-stone-800 text-stone-500 dark:text-stone-400">
                 <th className="py-2 px-2 min-w-[200px]">Хмель и альтернативы</th>
-                <th className="py-2 px-1 w-24">Вес (г)</th>
+                <th className="py-2 px-1 min-w-[130px]">Вес (г)</th>
                 <th className="py-2 px-1 w-24">Альфа-к-та (%)</th>
                 <th className="py-2 px-1 w-28">Время / Этап</th>
                 <th className="py-2 px-1 w-28">Назначение</th>
@@ -2311,15 +2345,16 @@ export const RecipeBuilder: React.FC<Props> = ({
                       <span className="text-[11px] text-stone-400 max-w-md">
                         Все хмели удалены. Найдите нужный сорт в строке поиска ниже или добавьте свой.
                       </span>
-                      <div className="w-full max-w-xs mt-1">
+                      <div className="mt-1">
                         <IngredientSearchSelect
                           type="hop"
+                          triggerMode="button"
+                          triggerLabel="Добавить хмель"
                           onSelectHop={(h) => addHop(h)}
                           onCustomAdd={(customName) => {
                             addHop(customName ? { name: customName, alphaAcid: 4.5 } : undefined);
                           }}
-                          placeholder="🔍 Найти хмель (начните ввод)..."
-                          className="w-full"
+                          placeholder="🔍 Поиск хмеля в списке..."
                         />
                       </div>
                       <button
@@ -2410,15 +2445,39 @@ export const RecipeBuilder: React.FC<Props> = ({
                       )}
                     </td>
                   <td className="py-2 px-1">
-                    <input
-                      type="number"
-                      min="1"
-                      max="1000"
-                      step="1"
-                      value={hop.weightG}
-                      onChange={(e) => updateHop(hop.id, { weightG: Math.max(1, parseFloat(e.target.value) || 0) })}
-                      className="w-20 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded px-2 py-1 font-mono font-bold"
-                    />
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleNudgeSingleHop(hop.id, -5)}
+                        className="w-6 h-7 rounded bg-stone-100 hover:bg-stone-200 dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-700 dark:text-stone-300 font-bold text-xs flex items-center justify-center cursor-pointer transition-transform active:scale-90"
+                        title="–5 г (уменьшить навеску хмеля)"
+                        aria-label={`Уменьшить вес хмеля ${hop.name} на 5 г`}
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <SafeNumberInput
+                        value={hop.weightG}
+                        onChange={(val) => updateHop(hop.id, { weightG: Math.max(0, val) })}
+                        min={0}
+                        max={10000}
+                        fallbackValue={0}
+                        allowDecimals={true}
+                        clearZeroOnFocus={true}
+                        selectOnFocus={true}
+                        placeholder="0"
+                        aria-label={`Вес хмеля ${hop.name} (г)`}
+                        className="w-16 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded px-1.5 py-1 font-mono font-bold text-center text-xs text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleNudgeSingleHop(hop.id, 5)}
+                        className="w-6 h-7 rounded bg-stone-100 hover:bg-stone-200 dark:bg-stone-800 dark:hover:bg-stone-700 text-stone-700 dark:text-stone-300 font-bold text-xs flex items-center justify-center cursor-pointer transition-transform active:scale-90"
+                        title="+5 г (увеличить навеску хмеля)"
+                        aria-label={`Увеличить вес хмеля ${hop.name} на 5 г`}
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
                   </td>
                   <td className="py-2 px-1">
                     <input
@@ -2480,6 +2539,26 @@ export const RecipeBuilder: React.FC<Props> = ({
             </tbody>
           </table>
         </div>
+
+        {/* Кнопка «+ Добавить хмель» под таблицей (открывает список выбора) */}
+        <IngredientSearchSelect
+          type="hop"
+          triggerMode="button"
+          triggerVariant="dashed"
+          triggerLabel="Добавить хмель"
+          onSelectHop={(h) => {
+            addHop({
+              name: h.name,
+              alphaAcid: h.alphaAcid,
+              profile: h.profile,
+              region: h.region
+            });
+          }}
+          onCustomAdd={(customName) => {
+            addHop(customName ? { name: customName, alphaAcid: 4.5 } : undefined);
+          }}
+          className="w-full"
+        />
 
         {/* Интерактивный D3 график профиля горечи (IBU) во времени кипячения */}
         {recipe.hops.length > 0 && showIbuChart && (

@@ -25,7 +25,7 @@ export const GrainItemSchema = z.object({
 export const HopItemSchema = z.object({
   id: z.string().min(1, 'ID хмеля не может быть пустым'),
   name: z.string().min(1, 'Название хмеля обязательно').max(100),
-  weightG: z.number().gt(0, 'Вес хмеля должен быть больше 0').max(10000, 'Вес хмеля не может превышать 10 кг'),
+  weightG: z.number().min(0, 'Вес хмеля не может быть отрицательным').max(10000, 'Вес хмеля не может превышать 10 кг'),
   alphaAcid: z.number().min(0, 'Альфа-кислота не может быть отрицательной').max(50, 'Альфа-кислота не может превышать 50%'),
   boilTimeMin: z.number().min(0, 'Время варки не может быть отрицательным').max(360, 'Время варки не может превышать 360 мин'),
   use: z.enum(['boil', 'aroma', 'whirlpool', 'dry_hop']),

@@ -45,6 +45,10 @@ import { AddBreweryModal } from './AddBreweryModal';
 import { PhoneConnectionGuideModal } from './PhoneConnectionGuideModal';
 import { BleHydrometerWidget } from './BleHydrometerWidget';
 import {
+  resolveControllerConnectionBadge,
+  evaluateTelemetryPollOutcome
+} from '../utils/controllerConnectionState';
+import {
   Cpu,
   Flame,
   Play,
@@ -197,11 +201,15 @@ export const UniholicBreweryController: React.FC<Props> = ({
   const [viewMode, setViewMode] = useState<'panel' | 'web_console'>('panel');
   const [webConsoleKey, setWebConsoleKey] = useState(0);
   const [commandFeedback, setCommandFeedback] = useState<{ type: 'ok' | 'warn'; text: string } | null>(null);
+  const [telemetryDataError, setTelemetryDataError] = useState<string | null>(null);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
 
   const detectedTelemetryEndpointRef = useRef<string | undefined>(undefined);
   const activeControlEndpointRef = useRef<string | undefined>(undefined);
   const discoveredWsPathsRef = useRef<string[]>([]);
   const discoveredControlPathsRef = useRef<string[]>([]);
+  const pollErrorCountRef = useRef<number>(0);
+  const wsInvalidFrameCountRef = useRef<number>(0);
 
   // Единый синхронизатор профиля пивоварни (activeBrewery + localStorage + device),
   // чтобы режим (Wi-Fi / Симулятор) и IP-адрес никогда не расходились между кнопками и после перезагрузки
@@ -230,6 +238,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
     activeControlEndpointRef.current = undefined;
     discoveredWsPathsRef.current = [];
     discoveredControlPathsRef.current = [];
+    pollErrorCountRef.current = 0;
+    wsInvalidFrameCountRef.current = 0;
+    setTelemetryDataError(null);
     setCommandFeedback(null);
     setWifiErrorBanner(null);
     setWifiSuccessBanner(null);
@@ -328,6 +339,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
     const targetPort = activeBrewery.port || 80;
 
     setIsTestingConnection(true);
+    setTelemetryDataError(null);
+    pollErrorCountRef.current = 0;
+    wsInvalidFrameCountRef.current = 0;
     setDevice(prev => ({ ...prev, connectionStatus: 'connecting' }));
 
     if (targetMode === 'simulator') {
@@ -476,6 +490,36 @@ export const UniholicBreweryController: React.FC<Props> = ({
     );
   };
 
+  // Повторное подключение к автоматике: сбрасывает ошибки данных/кэш эндпоинтов,
+  // перезапускает WS/SSE/HTTP-опрос и выполняет новый опрос контроллера
+  const handleReconnect = () => {
+    detectedTelemetryEndpointRef.current = undefined;
+    activeControlEndpointRef.current = undefined;
+    discoveredWsPathsRef.current = [];
+    discoveredControlPathsRef.current = [];
+    pollErrorCountRef.current = 0;
+    wsInvalidFrameCountRef.current = 0;
+    setTelemetryDataError(null);
+    setCommandFeedback(null);
+    setWifiErrorBanner(null);
+    setWifiSuccessBanner(null);
+
+    if (device.connectionMode === 'simulator') {
+      switchConnectionMode('real', true);
+      setReconnectAttempt(n => n + 1);
+      return;
+    }
+
+    setReconnectAttempt(n => n + 1);
+    void handleCheckConnection(activeBrewery.ip, 'real', true);
+  };
+
+  const connectionBadge = resolveControllerConnectionBadge(device, {
+    isTestingConnection,
+    dataError: telemetryDataError,
+    hasRealTelemetry: telemetry.hasRealTelemetry
+  });
+
   // Переключение активной пивоварни
   const handleSelectBrewery = (brewery: UserBrewery) => {
     setActiveBrewery(brewery);
@@ -486,6 +530,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
     activeControlEndpointRef.current = undefined;
     discoveredWsPathsRef.current = [];
     discoveredControlPathsRef.current = [];
+    pollErrorCountRef.current = 0;
+    wsInvalidFrameCountRef.current = 0;
+    setTelemetryDataError(null);
     setCommandFeedback(null);
     setLiveSyncDiagnostics(null);
 
@@ -591,6 +638,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
           const parsed = parseControllerTelemetry(event.data);
           if (parsed) {
             receivedAny = true;
+            pollErrorCountRef.current = 0;
+            wsInvalidFrameCountRef.current = 0;
+            setTelemetryDataError(null);
             applyParsedTelemetry(parsed);
             setDevice(prev => ({
               ...prev,
@@ -600,6 +650,11 @@ export const UniholicBreweryController: React.FC<Props> = ({
               detectedEndpoint: wsUrl.replace(/^ws:\/\/[^/]+/, 'ws:'),
               lastTelemetryAt: new Date().toISOString()
             }));
+          } else if (receivedAny) {
+            wsInvalidFrameCountRef.current += 1;
+            if (wsInvalidFrameCountRef.current >= 3) {
+              setTelemetryDataError('Получены некорректные пакеты данных по WebSocket — нажмите «Повторное подключение».');
+            }
           }
         };
 
@@ -610,6 +665,14 @@ export const UniholicBreweryController: React.FC<Props> = ({
         ws.onclose = () => {
           if (!isCancelled && !receivedAny) {
             tryConnectWebSocket(idx + 1);
+          } else if (!isCancelled && receivedAny) {
+            setTelemetryDataError('WebSocket-соединение с автоматикой прервалось — нажмите «Повторное подключение».');
+            setDevice(prev => ({
+              ...prev,
+              isConnected: false,
+              connectionStatus: 'failed',
+              telemetryLinkState: 'disconnected'
+            }));
           }
         };
       } catch {
@@ -629,6 +692,8 @@ export const UniholicBreweryController: React.FC<Props> = ({
           if (isCancelled || typeof ev.data !== 'string') return;
           const parsed = parseControllerTelemetry(ev.data);
           if (parsed) {
+            pollErrorCountRef.current = 0;
+            setTelemetryDataError(null);
             applyParsedTelemetry(parsed);
             setDevice(prev => ({
               ...prev,
@@ -660,14 +725,34 @@ export const UniholicBreweryController: React.FC<Props> = ({
         2200
       );
       if (isCancelled) return;
+      const outcome = evaluateTelemetryPollOutcome({
+        consecutiveFailures: pollErrorCountRef.current,
+        telemetryOk: Boolean(syncRes.telemetryOk && syncRes.telemetry),
+        httpReachable: syncRes.httpReachable,
+        errorMessage: syncRes.error
+      });
+      pollErrorCountRef.current = outcome.nextConsecutiveFailures;
+
       if (syncRes.telemetryOk && syncRes.telemetry) {
+        setTelemetryDataError(null);
         applyParsedTelemetry(syncRes.telemetry);
         setDevice(prev => ({
           ...prev,
           isConnected: true,
+          connectionStatus: 'connected',
           telemetryLinkState: 'telemetry_active',
           lastPingMs: syncRes.pingMs ?? prev.lastPingMs,
           lastTelemetryAt: new Date().toISOString()
+        }));
+      } else if (outcome.shouldMarkDisconnected) {
+        setTelemetryDataError(outcome.dataError);
+        setTelemetry(prev => ({ ...prev, hasRealTelemetry: false }));
+        setDevice(prev => ({
+          ...prev,
+          isConnected: false,
+          connectionStatus: outcome.nextLinkState === 'http_only_no_api' ? 'connected' : 'failed',
+          telemetryLinkState: outcome.nextLinkState === 'keep' ? prev.telemetryLinkState : outcome.nextLinkState,
+          lastErrorMessage: outcome.dataError || prev.lastErrorMessage
         }));
       }
     }, 2500);
@@ -686,7 +771,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
         } catch {}
       }
     };
-  }, [device.connectionMode, device.connectionStatus, activeBrewery.ip, activeBrewery.port]);
+  }, [device.connectionMode, device.connectionStatus, activeBrewery.ip, activeBrewery.port, reconnectAttempt]);
 
   // Отправка реальной управляющей команды на автоматику (честно проверяет ответ контроллера)
   const dispatchRealCommand = async (
@@ -1209,61 +1294,61 @@ export const UniholicBreweryController: React.FC<Props> = ({
                 </span>
               </div>
 
-              {/* Честная индикация состояния Wi-Fi и реального доступа к телеметрии */}
+              {/* Честный индикатор статуса соединения ('Подключено' / 'Отключено') и кнопка «Повторное подключение» */}
               <div className="mt-2 flex items-center gap-2 flex-wrap text-xs">
-                {device.connectionMode === 'simulator' ? (
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-100 dark:bg-indigo-950/80 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-700 font-bold">
-                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                    <span>Симулятор (демо-данные)</span>
-                  </span>
-                ) : device.connectionStatus === 'connecting' || isTestingConnection ? (
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 font-bold animate-pulse">
-                    <RefreshCw className="w-3.5 h-3.5 text-amber-600 animate-spin" />
-                    <span>Опрос автоматики...</span>
-                  </div>
-                ) : device.connectionStatus === 'connected' && device.telemetryLinkState === 'telemetry_active' ? (
-                  <button
-                    type="button"
-                    onClick={() => handleCheckConnection(activeBrewery.ip, 'real', true)}
-                    disabled={isTestingConnection}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-100 dark:bg-emerald-950/80 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 font-bold hover:bg-emerald-200 dark:hover:bg-emerald-900 transition-colors cursor-pointer"
-                    title="Получены реальные показания с датчика контроллера. Нажмите для обновления."
-                  >
-                    <span className="relative flex h-2 w-2">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-                    </span>
-                    <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <span>Телеметрия активна</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-200/80 dark:bg-emerald-800/80 font-mono font-black text-emerald-900 dark:text-emerald-100">
-                      {device.lastPingMs || 14} мс
-                    </span>
-                  </button>
-                ) : device.connectionStatus === 'connected' && device.telemetryLinkState === 'http_only_no_api' ? (
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('web_console')}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 border border-amber-400 dark:border-amber-700 font-bold hover:bg-amber-200 dark:hover:bg-amber-900 transition-colors cursor-pointer"
-                    title="IP-адрес автоматики отвечает, но JSON API прошивки не распознан. Нажмите, чтобы открыть родной веб-пульт."
-                  >
+                <span
+                  data-testid="controller-connection-indicator"
+                  title={connectionBadge.detailText}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-black ${
+                    connectionBadge.tone === 'connected'
+                      ? 'bg-emerald-100 dark:bg-emerald-950/80 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
+                      : connectionBadge.tone === 'connecting'
+                      ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700 animate-pulse'
+                      : connectionBadge.tone === 'warning'
+                      ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 border-amber-400 dark:border-amber-700'
+                      : connectionBadge.tone === 'simulator'
+                      ? 'bg-indigo-100 dark:bg-indigo-950/80 text-indigo-800 dark:text-indigo-300 border-indigo-300 dark:border-indigo-700'
+                      : 'bg-rose-100 dark:bg-rose-950/80 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-700'
+                  }`}
+                >
+                  {connectionBadge.tone === 'connected' ? (
+                    <>
+                      <span className="relative flex h-2 w-2">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                        <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+                      </span>
+                      <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    </>
+                  ) : connectionBadge.tone === 'connecting' ? (
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-600 animate-spin shrink-0" />
+                  ) : connectionBadge.tone === 'warning' ? (
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                    <span>Wi-Fi есть • API не распознан</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-200 dark:bg-amber-800 font-mono font-black">
-                      {device.lastPingMs || 20} мс
+                  ) : connectionBadge.tone === 'simulator' ? (
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <>
+                      <span className="inline-flex rounded-full h-2 w-2 bg-rose-500 shrink-0" />
+                      <WifiOff className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                    </>
+                  )}
+                  <span>{connectionBadge.label}</span>
+                  {connectionBadge.isConnectedToHardware && device.lastPingMs && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-200/80 dark:bg-emerald-800/80 font-mono font-black text-emerald-900 dark:text-emerald-100">
+                      {device.lastPingMs} мс
                     </span>
-                  </button>
-                ) : (
+                  )}
+                </span>
+
+                {connectionBadge.showReconnectButton && (
                   <button
                     type="button"
-                    onClick={() => setTroubleshootModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-100 dark:bg-rose-950/80 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700 font-black hover:bg-rose-200 transition-colors cursor-pointer"
-                    title="Нажмите для просмотра способов устранения сбоя"
+                    onClick={handleReconnect}
+                    disabled={isTestingConnection}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-blue-600 hover:bg-blue-700 text-white font-bold shadow-xs transition-all cursor-pointer active:scale-95 disabled:opacity-50"
+                    title="Сбросить кеш протокола и заново подключиться к автоматике"
                   >
-                    <WifiOff className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                    <span>Нет связи с автоматикой</span>
-                    <span className="text-[10px] bg-rose-200 dark:bg-rose-900 px-1.5 py-0.5 rounded font-bold underline">
-                      Диагностика
-                    </span>
+                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isTestingConnection ? 'animate-spin' : ''}`} />
+                    <span>Повторное подключение</span>
                   </button>
                 )}
 
@@ -1467,6 +1552,28 @@ export const UniholicBreweryController: React.FC<Props> = ({
         )}
       </div>
 
+      {/* Баннер ошибки данных телеметрии с быстрой кнопкой повторного подключения */}
+      {device.connectionMode === 'real' && telemetryDataError && (
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/60 border-2 border-rose-400 dark:border-rose-700 text-rose-950 dark:text-rose-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-black text-sm">Ошибка получения данных от автоматики</div>
+              <p className="leading-snug opacity-90">{telemetryDataError}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleReconnect}
+            disabled={isTestingConnection}
+            className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer shadow-xs disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isTestingConnection ? 'animate-spin' : ''}`} />
+            <span>{isTestingConnection ? 'Подключение...' : 'Повторное подключение'}</span>
+          </button>
+        </div>
+      )}
+
       {/* Постоянное честное предупреждение, если Wi-Fi доходит до IP, но доступа к API прошивки нет */}
       {device.connectionMode === 'real' && device.telemetryLinkState === 'http_only_no_api' && viewMode === 'panel' && (
         <div className="p-3.5 sm:p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border-2 border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100 text-xs space-y-2.5 shadow-sm">
@@ -1482,6 +1589,15 @@ export const UniholicBreweryController: React.FC<Props> = ({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 pl-7">
+            <button
+              type="button"
+              onClick={handleReconnect}
+              disabled={isTestingConnection}
+              className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isTestingConnection ? 'animate-spin' : ''}`} />
+              <span>Повторное подключение</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1524,6 +1640,15 @@ export const UniholicBreweryController: React.FC<Props> = ({
               <p className="leading-snug">{commandFeedback.text}</p>
               {commandFeedback.type === 'warn' && (
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleReconnect}
+                    disabled={isTestingConnection}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isTestingConnection ? 'animate-spin' : ''}`} />
+                    <span>Повторное подключение</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -1744,11 +1869,11 @@ export const UniholicBreweryController: React.FC<Props> = ({
             <button
               type="button"
               disabled={isTestingConnection}
-              onClick={() => handleCheckConnection(device.activeIp, device.connectionMode, true)}
+              onClick={handleReconnect}
               className="px-3.5 py-2 rounded-xl bg-white dark:bg-stone-800 hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-900 dark:text-white font-bold text-xs flex items-center gap-1.5 border border-rose-300 dark:border-rose-700 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isTestingConnection ? 'animate-spin' : ''}`} />
-              <span>{isTestingConnection ? 'Проверка...' : 'Повторить попытку'}</span>
+              <span>{isTestingConnection ? 'Подключение...' : 'Повторное подключение'}</span>
             </button>
 
             <button
@@ -2135,9 +2260,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Индикатор статуса процесса под дисплеем */}
-        <div className="mt-4 flex flex-wrap items-center justify-between text-xs text-stone-700 dark:text-stone-300 font-bold px-2">
-          <div className="flex items-center gap-2">
+        {/* Индикатор статуса процесса и соединения под дисплеем */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-700 dark:text-stone-300 font-bold px-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span>Статус варки:</span>
             <span className="px-2 py-0.5 rounded-lg bg-black/10 dark:bg-black/30 font-black text-blue-800 dark:text-blue-300">
               {telemetry.status === 'idle' && 'Ожидание запуска'}
@@ -2152,6 +2277,51 @@ export const UniholicBreweryController: React.FC<Props> = ({
               {telemetry.status === 'finished' && '🎉 Варка завершена!'}
               {telemetry.status === 'paused' && 'Пауза'}
             </span>
+
+            <span
+              data-testid="faceplate-connection-status"
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg font-black border ${
+                connectionBadge.tone === 'connected'
+                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+                  : connectionBadge.tone === 'connecting'
+                  ? 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/40'
+                  : connectionBadge.tone === 'simulator'
+                  ? 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/40'
+                  : connectionBadge.tone === 'warning'
+                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40'
+                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+              }`}
+              title={connectionBadge.detailText}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  connectionBadge.tone === 'connected'
+                    ? 'bg-emerald-500'
+                    : connectionBadge.tone === 'connecting'
+                    ? 'bg-blue-500 animate-pulse'
+                    : connectionBadge.tone === 'simulator'
+                    ? 'bg-indigo-500'
+                    : connectionBadge.tone === 'warning'
+                    ? 'bg-amber-500'
+                    : 'bg-rose-500'
+                }`}
+              />
+              <span>Соединение: {connectionBadge.shortLabel}</span>
+            </span>
+
+            {connectionBadge.showReconnectButton && (
+              <button
+                type="button"
+                onClick={handleReconnect}
+                disabled={isTestingConnection}
+                data-testid="faceplate-reconnect-btn"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-black text-xs cursor-pointer transition-colors disabled:opacity-50"
+                title="Повторно подключиться к автоматике и восстановить обмен данными"
+              >
+                <RefreshCw className={`w-3 h-3 ${isTestingConnection ? 'animate-spin' : ''}`} />
+                <span>Повторное подключение</span>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-2 mt-2 sm:mt-0">
