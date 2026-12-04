@@ -26,6 +26,7 @@ import {
   getBreweryModelSpec,
   probeBreweryConnection
 } from '../services/breweryModels';
+import { discoverAndReadBreweryTelemetry } from '../services/breweryLiveClient';
 
 interface Props {
   isOpen: boolean;
@@ -46,7 +47,7 @@ export const AddBreweryModal: React.FC<Props> = ({
 }) => {
   const [selectedModelId, setSelectedModelId] = useState<BreweryModelId>('uniholic');
   const [name, setName] = useState('');
-  const [connectionMode, setConnectionMode] = useState<BreweryConnectionMode>('simulator');
+  const [connectionMode, setConnectionMode] = useState<BreweryConnectionMode>('ap');
   const [ip, setIp] = useState('192.168.4.1');
   const [port, setPort] = useState(80);
   const [ssid, setSsid] = useState('Uniholic');
@@ -56,12 +57,14 @@ export const AddBreweryModal: React.FC<Props> = ({
   const [pumpRestMinutes, setPumpRestMinutes] = useState(1);
   const [notes, setNotes] = useState('');
 
-  // Состояние проверки пинга
+  // Состояние проверки пинга и реального доступа к телеметрии
   const [isProbing, setIsProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<{
-    success: boolean;
+    status: 'telemetry_ok' | 'http_only' | 'simulator' | 'failed';
     pingMs?: number;
-    error?: string;
+    tempC?: number;
+    endpoint?: string;
+    message: string;
   } | null>(null);
 
   const selectedSpec = getBreweryModelSpec(selectedModelId);
@@ -84,7 +87,7 @@ export const AddBreweryModal: React.FC<Props> = ({
       const defaultSpec = getBreweryModelSpec('uniholic');
       setSelectedModelId('uniholic');
       setName('Моя пивоварня (Юнихолик)');
-      setConnectionMode('simulator');
+      setConnectionMode('ap');
       setIp(defaultSpec.defaultIp);
       setPort(defaultSpec.defaultPort);
       setSsid(defaultSpec.defaultSsid);
@@ -113,10 +116,54 @@ export const AddBreweryModal: React.FC<Props> = ({
     setProbeResult(null);
   };
 
-  // Проверка связи
+  // Честная проверка связи и реального доступа к телеметрии контроллера
   const handleTestConnection = async () => {
     setIsProbing(true);
     setProbeResult(null);
+
+    if (connectionMode === 'simulator') {
+      setIsProbing(false);
+      setProbeResult({
+        status: 'simulator',
+        message: 'Выбран режим симулятора — проверка реальной автоматики не выполняется, команды на физический блок отправляться не будут.'
+      });
+      return;
+    }
+
+    const spec = getBreweryModelSpec(selectedModelId);
+    const syncRes = await discoverAndReadBreweryTelemetry(
+      ip,
+      Number(port) || spec.defaultPort || 80,
+      undefined,
+      3000,
+      spec.endpoints.status
+    );
+
+    if (syncRes.httpReachable && syncRes.telemetryOk && syncRes.telemetry) {
+      setIsProbing(false);
+      const tempText =
+        syncRes.telemetry.currentTempC !== undefined
+          ? ` Датчик: ${syncRes.telemetry.currentTempC.toFixed(1)}°C.`
+          : '';
+      setProbeResult({
+        status: 'telemetry_ok',
+        pingMs: syncRes.pingMs,
+        tempC: syncRes.telemetry.currentTempC,
+        endpoint: syncRes.detectedEndpoint,
+        message: `Доступ к автоматике получен! Телеметрия считана с ${syncRes.detectedEndpoint} (пинг ${syncRes.pingMs ?? 15} мс).${tempText}`
+      });
+      return;
+    }
+
+    if (syncRes.httpReachable && !syncRes.telemetryOk) {
+      setIsProbing(false);
+      setProbeResult({
+        status: 'http_only',
+        pingMs: syncRes.pingMs,
+        message: `Wi-Fi связь с ${ip}:${port} есть (${syncRes.pingMs ?? 20} мс), но API телеметрии этой прошивки не распознан. После сохранения используйте вкладку «Веб-пульт автоматики» или скопируйте «Диагностику API».`
+      });
+      return;
+    }
 
     const testBrewery: UserBrewery = {
       id: editingBrewery?.id || 'temp',
@@ -137,11 +184,18 @@ export const AddBreweryModal: React.FC<Props> = ({
 
     const res = await probeBreweryConnection(testBrewery);
     setIsProbing(false);
-    setProbeResult({
-      success: res.success,
-      pingMs: res.pingMs,
-      error: res.error
-    });
+    if (res.success) {
+      setProbeResult({
+        status: 'http_only',
+        pingMs: res.pingMs,
+        message: `IP ${ip}:${port} откликается по Wi-Fi (${res.pingMs ?? 20} мс), но прочитать параметры API не удалось (CORS или нестандартная прошивка). Доступ к датчикам пока не получен.`
+      });
+    } else {
+      setProbeResult({
+        status: 'failed',
+        message: `Блок не ответил: ${res.error || syncRes.error || 'нет связи по Wi-Fi'}`
+      });
+    }
   };
 
   const handleSave = (e: React.FormEvent) => {
@@ -463,23 +517,26 @@ export const AddBreweryModal: React.FC<Props> = ({
           {probeResult && (
             <div
               className={`p-3 rounded-2xl border text-xs font-medium animate-in fade-in ${
-                probeResult.success
+                probeResult.status === 'telemetry_ok'
                   ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                  : probeResult.status === 'http_only'
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                  : probeResult.status === 'simulator'
+                  ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200'
                   : 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-800 dark:text-red-200'
               }`}
             >
-              <div className="flex items-center gap-2 font-bold">
-                {probeResult.success ? (
-                  <>
-                    <Check className="w-4 h-4 text-emerald-600" />
-                    <span>Связь установлена успешно! Пинг: {probeResult.pingMs} мс</span>
-                  </>
+              <div className="flex items-start gap-2 font-bold">
+                {probeResult.status === 'telemetry_ok' ? (
+                  <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : probeResult.status === 'http_only' ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                ) : probeResult.status === 'simulator' ? (
+                  <Radio className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
                 ) : (
-                  <>
-                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-                    <span>Блок не ответил: {probeResult.error}</span>
-                  </>
+                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                 )}
+                <span className="leading-snug">{probeResult.message}</span>
               </div>
             </div>
           )}

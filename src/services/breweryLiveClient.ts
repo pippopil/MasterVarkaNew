@@ -42,6 +42,9 @@ export interface BreweryLiveSyncResult {
     baseUrl: string;
     testedEndpoints: TestedEndpointDiagnostic[];
     discoveredPaths: string[];
+    discoveredWsPaths: string[];
+    discoveredControlPaths: string[];
+    scannedScripts: string[];
     rawRootSnippet?: string;
     timestamp: string;
   };
@@ -70,6 +73,7 @@ export interface BreweryCommandResult {
   endpoint?: string;
   statusCode?: number;
   responseSnippet?: string;
+  rejectedReason?: 'html_fallback' | 'api_error' | 'http_error' | 'network_error';
   error?: string;
 }
 
@@ -154,6 +158,51 @@ async function performLocalHttp(
   }
 }
 
+export function isHtmlDocument(rawText: string): boolean {
+  const trimmed = rawText.trim().toLowerCase();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<head') ||
+    trimmed.startsWith('<body') ||
+    (trimmed.includes('<html') && trimmed.includes('</html>'))
+  );
+}
+
+function isApiErrorPayload(rawText: string): string | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'not found' ||
+    lower === '404 not found' ||
+    lower.startsWith('error:') ||
+    lower.includes('unknown command') ||
+    lower.includes('invalid command')
+  ) {
+    return trimmed.slice(0, 120);
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (obj.ok === false || obj.success === false || obj.accepted === false) {
+        return typeof obj.error === 'string'
+          ? obj.error
+          : typeof obj.message === 'string'
+          ? obj.message
+          : 'Контроллер вернул ошибку';
+      }
+      if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
+        return obj.error.trim();
+      }
+    } catch {
+      // ignore non-JSON
+    }
+  }
+  return null;
+}
+
 function toFiniteNumber(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string') {
@@ -182,7 +231,7 @@ function mapRawStatus(raw: unknown): UniholicBrewStatus | undefined {
   if (!s) return undefined;
   if (s.includes('idle') || s.includes('stop') || s.includes('wait') || s === 'off' || s === 'ready') return 'idle';
   if (s.includes('pause')) return 'paused';
-  if (s.includes('strike') || s.includes('heat') && s.includes('water')) return 'heating_strike';
+  if (s.includes('strike') || (s.includes('heat') && s.includes('water'))) return 'heating_strike';
   if (s.includes('malt')) return 'wait_malt_add';
   if (s.includes('mashout') || s.includes('mash_out')) return 'mash_out';
   if (s.includes('sparge')) return 'wait_sparge';
@@ -230,7 +279,8 @@ function pickBoolean(flat: Record<string, unknown>, keys: string[]): boolean | u
 }
 
 /**
- * Разбор реальной телеметрии из JSON или SSE-строки (поддержка Uniholic, BrewManiacEx, CraftBeerPi, ESP REST).
+ * Разбор реальной телеметрии из JSON, SSE-строки или key=value ответа
+ * (поддержка Uniholic, BrewManiacEx, CraftBeerPi, Open ArdBir, ESP REST).
  * Корректно обрабатывает 0 / 0.0°C (никогда не заменяет 0 на дефолтное значение).
  */
 export function parseControllerTelemetry(rawText: string): ParsedControllerTelemetry | null {
@@ -249,8 +299,8 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
     }
   }
 
-  // Пропускаем чистый HTML
-  if (jsonCandidate.startsWith('<!') || jsonCandidate.toLowerCase().startsWith('<html')) {
+  // Пропускаем HTML-документы
+  if (isHtmlDocument(jsonCandidate)) {
     return null;
   }
 
@@ -262,7 +312,7 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
     }
   } catch {
     // Не JSON — проверяем key=value формат, например "temp=0.0;target=65;heater=0;pump=0"
-    if (/[a-zA-Z_]+\s*=\s*[-0-9.]+/.test(trimmed) && !trimmed.includes('<body')) {
+    if (/[a-zA-Z_]+\s*=\s*[-0-9.]+/.test(trimmed) && !trimmed.includes('<body') && !trimmed.includes('<html')) {
       const kv: Record<string, unknown> = {};
       const regex = /([a-zA-Z0-9_]+)\s*=\s*([^;&,\r\n]+)/g;
       let match: RegExpExecArray | null = regex.exec(trimmed);
@@ -290,15 +340,21 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
     'temp_c',
     't',
     't1',
+    't0',
     'temp1',
+    'temp0',
     'ct',
     'rt',
     'pv',
+    'curtemp',
+    'cur_temp',
     'ds18b20',
     'ds18b20_1',
     'temperatures.ds18b20_1',
     'sensor_temp',
-    'wort_temp'
+    'wort_temp',
+    'mash_temp',
+    'kettle_temp'
   ]);
 
   const targetTempC = pickNumber(flat, [
@@ -308,9 +364,11 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
     'target',
     'setpoint',
     'set_temp',
+    'settemp',
     'sp',
     'st',
-    'tt'
+    'tt',
+    'sv'
   ]);
 
   const pwmRaw = pickNumber(flat, [
@@ -321,7 +379,9 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
     'power',
     'heater_power',
     'pwr',
-    'output'
+    'output',
+    'ten_pwm',
+    'heat_power'
   ]);
 
   // Нормализация ШИМ: если контроллер шлёт 0..255 (ESP8266/Arduino), приводим к 0..100%
@@ -332,7 +392,18 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
         : Math.max(0, Math.round(pwmRaw))
       : undefined;
 
-  const heaterFlag = pickBoolean(flat, ['heater', 'heater_active', 'ssr', 'heat', 'h', 'ht', 'ten']);
+  const heaterFlag = pickBoolean(flat, [
+    'heater',
+    'heater_active',
+    'heater_on',
+    'heater1',
+    'ssr',
+    'heat',
+    'h',
+    'ht',
+    'ten',
+    'ten1'
+  ]);
   const heaterActive =
     heaterFlag !== undefined
       ? heaterFlag
@@ -340,7 +411,16 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
       ? heaterPwmPercent > 0
       : undefined;
 
-  const pumpActive = pickBoolean(flat, ['pump', 'pump_active', 'p', 'pmp', 'recirc', 'nasos']);
+  const pumpActive = pickBoolean(flat, [
+    'pump',
+    'pump_active',
+    'pump_on',
+    'pump1',
+    'p',
+    'pmp',
+    'recirc',
+    'nasos'
+  ]);
 
   const pauseRemainingSeconds = pickNumber(flat, [
     'timer_sec',
@@ -389,64 +469,156 @@ export function parseControllerTelemetry(rawText: string): ParsedControllerTelem
     pumpActive,
     status,
     currentPauseName,
-    pauseRemainingSeconds: pauseRemainingSeconds !== undefined ? Math.max(0, Math.round(pauseRemainingSeconds)) : undefined,
+    pauseRemainingSeconds:
+      pauseRemainingSeconds !== undefined ? Math.max(0, Math.round(pauseRemainingSeconds)) : undefined,
     firmware,
     rawFieldsCount
   };
 }
 
 /**
- * Поиск потенциальных эндпоинтов и WebSocket-адресов внутри HTML/JS главной страницы контроллера
+ * Извлечение путей к локальным JS-скриптам контроллера из HTML (<script src="...">)
  */
-export function extractDiscoveredPathsFromHtml(html: string): string[] {
+export function extractScriptSourcesFromHtml(html: string): string[] {
   if (!html) return [];
+  const found = new Set<string>();
+  const regex = /<script[^>]+src\s*=\s*['"]([^'"]+)['"]/gi;
+  let match: RegExpExecArray | null = regex.exec(html);
+  while (match) {
+    const raw = match[1]?.trim();
+    if (
+      raw &&
+      !raw.startsWith('http://') &&
+      !raw.startsWith('https://') &&
+      !raw.startsWith('//') &&
+      raw.length <= 120
+    ) {
+      const normalized = raw.startsWith('/') ? raw : `/${raw.replace(/^\.\//, '')}`;
+      found.add(normalized);
+    }
+    match = regex.exec(html);
+  }
+  return Array.from(found).slice(0, 3);
+}
+
+/**
+ * Поиск потенциальных HTTP / SSE / WebSocket эндпоинтов внутри HTML или JS контроллера
+ */
+export function extractDiscoveredPathsFromHtml(source: string): string[] {
+  if (!source) return [];
   const found = new Set<string>();
 
   const patterns = [
-    /(?:fetch|open|getJSON|ajax)\s*\(\s*['"`]([^'"`\s]+)['"`]/gi,
+    /(?:fetch|getJSON|ajax|axios\.(?:get|post))\s*\(\s*['"`]([^'"`\s]+)['"`]/gi,
+    /\.open\s*\(\s*['"`](?:GET|POST|PUT)['"`]\s*,\s*['"`]([^'"`\s]+)['"`]/gi,
     /new\s+WebSocket\s*\(\s*['"`]([^'"`\s]+)['"`]/gi,
     /new\s+EventSource\s*\(\s*['"`]([^'"`\s]+)['"`]/gi,
-    /['"`](\/(?:api\/[a-zA-Z0-9_/-]+|[a-zA-Z0-9_-]+\.(?:php|json)|status|state|data|sensors|control|cmd|ws|telemetry|lcd|config|settings|get[a-zA-Z0-9_-]*|set[a-zA-Z0-9_-]*))['"`]/gi
+    /['"`](\/(?:api\/[a-zA-Z0-9_/-]+|[a-zA-Z0-9_-]+\.(?:php|json)|status|state|data|sensors|control|cmd|ws|websocket|events|sse|telemetry|lcd|config|settings|temp|live|values|info|get[a-zA-Z0-9_-]*|set[a-zA-Z0-9_-]*))['"`]/gi
   ];
 
   for (const regex of patterns) {
-    let match: RegExpExecArray | null = regex.exec(html);
+    let match: RegExpExecArray | null = regex.exec(source);
     while (match) {
       const candidate = match[1]?.trim();
-      if (candidate && candidate.length <= 80 && !candidate.endsWith('.css') && !candidate.endsWith('.png') && !candidate.endsWith('.ico')) {
+      if (
+        candidate &&
+        candidate.length <= 100 &&
+        !candidate.endsWith('.css') &&
+        !candidate.endsWith('.png') &&
+        !candidate.endsWith('.jpg') &&
+        !candidate.endsWith('.svg') &&
+        !candidate.endsWith('.ico') &&
+        !candidate.endsWith('.woff') &&
+        !candidate.endsWith('.woff2') &&
+        !candidate.endsWith('.js')
+      ) {
         found.add(candidate);
       }
-      match = regex.exec(html);
+      match = regex.exec(source);
     }
   }
 
-  return Array.from(found).slice(0, 15);
+  return Array.from(found).slice(0, 20);
+}
+
+/**
+ * Извлечение WebSocket URL/путей (включая шаблон `ws://${location.hostname}:81/ws`)
+ */
+export function extractWebSocketUrlsFromSource(
+  source: string,
+  cleanHost: string,
+  defaultPort: number
+): string[] {
+  if (!source) return [];
+  const found = new Set<string>();
+
+  // 1. Прямые строки new WebSocket("ws://...") или new WebSocket("/ws")
+  const wsRegex = /new\s+WebSocket\s*\(\s*['"`]([^'"`]+)['"`]/gi;
+  let match: RegExpExecArray | null = wsRegex.exec(source);
+  while (match) {
+    const raw = match[1]?.trim();
+    if (raw) {
+      if (raw.startsWith('ws://') || raw.startsWith('wss://')) {
+        // Подставляем реальный cleanHost, если внутри шаблон ${location.hostname} / ${window.location.host}
+        const resolved = raw
+          .replace(/\$\{[^}]*hostname[^}]*\}/gi, cleanHost)
+          .replace(/\$\{[^}]*host[^}]*\}/gi, `${cleanHost}:${defaultPort}`);
+        if (!resolved.includes('${')) {
+          found.add(resolved);
+        }
+      } else if (raw.startsWith('/')) {
+        found.add(`ws://${cleanHost}:${defaultPort}${raw}`);
+      }
+    }
+    match = wsRegex.exec(source);
+  }
+
+  // 2. Явные пути вида "/ws" или "/websocket"
+  if (/['"`]\/websocket['"`]/i.test(source)) {
+    found.add(`ws://${cleanHost}:${defaultPort}/websocket`);
+  }
+  if (/['"`]\/ws['"`]/i.test(source)) {
+    found.add(`ws://${cleanHost}:${defaultPort}/ws`);
+  }
+  if (/:81\b/.test(source) && /WebSocket/i.test(source)) {
+    found.add(`ws://${cleanHost}:81/`);
+  }
+
+  return Array.from(found).slice(0, 6);
 }
 
 const DEFAULT_TELEMETRY_PATHS = [
   '/status',
   '/api/status',
   '/api/telemetry',
-  '/state',
+  '/api/data',
   '/data',
+  '/state',
   '/sensors',
   '/api/sensors',
   '/json',
-  '/status.php'
+  '/status.php',
+  '/getparams',
+  '/get_status',
+  '/temp',
+  '/live',
+  '/info',
+  '/events'
 ];
 
 /**
  * Поиск рабочего эндпоинта и чтение реальной телеметрии с Wi-Fi контроллера пивоварни.
  * В отличие от простого ping, честно различает:
  * 1) httpReachable + telemetryOk (реальные данные получены с датчика)
- * 2) httpReachable + !telemetryOk (Wi-Fi и веб-интерфейс есть, но JSON API не распознан)
+ * 2) httpReachable + !telemetryOk (Wi-Fi и веб-интерфейс есть, но API прошивки не распознан)
  * 3) !httpReachable (контроллер недоступен по Wi-Fi)
  */
 export async function discoverAndReadBreweryTelemetry(
   ip: string,
   port: number = 80,
   preferredEndpoint?: string,
-  timeoutMs = 2500
+  timeoutMs = 2500,
+  modelStatusPath?: string
 ): Promise<BreweryLiveSyncResult> {
   const timestamp = new Date().toISOString();
   const cleanHost = ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
@@ -454,6 +626,9 @@ export async function discoverAndReadBreweryTelemetry(
 
   const testedEndpoints: TestedEndpointDiagnostic[] = [];
   let discoveredPaths: string[] = [];
+  let discoveredWsPaths: string[] = [];
+  let discoveredControlPaths: string[] = [];
+  const scannedScripts: string[] = [];
   let rawRootSnippet: string | undefined;
   let anyReachable = false;
   let lastPingMs: number | undefined;
@@ -492,6 +667,9 @@ export async function discoverAndReadBreweryTelemetry(
             baseUrl,
             testedEndpoints,
             discoveredPaths,
+            discoveredWsPaths,
+            discoveredControlPaths,
+            scannedScripts,
             timestamp
           }
         };
@@ -502,13 +680,13 @@ export async function discoverAndReadBreweryTelemetry(
     }
   }
 
-  // Полное автообнаружение: проверяем корень '/' и стандартные JSON-эндпоинты
+  // Полное автообнаружение: проверяем корень '/' и анализируем HTML + подключённые локальные JS-скрипты
   const rootRes = await performLocalHttp(`${baseUrl}/`, { method: 'GET', timeoutMs });
   usedWifiNetwork = rootRes.usedWifiNetwork ?? usedWifiNetwork;
   if (rootRes.reachable) {
     anyReachable = true;
     lastPingMs = rootRes.pingMs;
-    rawRootSnippet = rootRes.body.slice(0, 400);
+    rawRootSnippet = rootRes.body.slice(0, 600);
     const rootParsed = parseControllerTelemetry(rootRes.body);
     testedEndpoints.push({
       path: '/',
@@ -531,13 +709,43 @@ export async function discoverAndReadBreweryTelemetry(
           baseUrl,
           testedEndpoints,
           discoveredPaths,
+          discoveredWsPaths,
+          discoveredControlPaths,
+          scannedScripts,
           rawRootSnippet,
           timestamp
         }
       };
     }
 
-    discoveredPaths = extractDiscoveredPathsFromHtml(rootRes.body);
+    const pathSet = new Set<string>(extractDiscoveredPathsFromHtml(rootRes.body));
+    const wsSet = new Set<string>(extractWebSocketUrlsFromSource(rootRes.body, cleanHost, port));
+
+    // Сканируем до 3 локальных JS-скриптов (<script src="/app.js">), где обычно описаны fetch/WebSocket вызовы
+    const scripts = extractScriptSourcesFromHtml(rootRes.body);
+    for (const scriptPath of scripts) {
+      const jsRes = await performLocalHttp(`${baseUrl}${scriptPath}`, {
+        method: 'GET',
+        timeoutMs: Math.min(timeoutMs, 1500)
+      });
+      if (jsRes.reachable && (jsRes.statusCode ?? 0) >= 200 && (jsRes.statusCode ?? 0) < 300 && jsRes.body) {
+        scannedScripts.push(scriptPath);
+        for (const p of extractDiscoveredPathsFromHtml(jsRes.body)) {
+          pathSet.add(p);
+        }
+        for (const ws of extractWebSocketUrlsFromSource(jsRes.body, cleanHost, port)) {
+          wsSet.add(ws);
+        }
+      }
+    }
+
+    discoveredPaths = Array.from(pathSet);
+    discoveredWsPaths = Array.from(wsSet);
+    discoveredControlPaths = discoveredPaths.filter(
+      (p) =>
+        p.startsWith('/') &&
+        /(control|cmd|command|set|button|action|start|stop|heater|pump|recipe)/i.test(p)
+    );
   } else {
     lastFailureReason = rootRes.failureReason;
     lastError = rootRes.error;
@@ -549,15 +757,17 @@ export async function discoverAndReadBreweryTelemetry(
     });
   }
 
-  // Если корень вообще не ответил (таймаут/недоступен), проверяем только /status для страховки и выходим быстро
+  // Если корень вообще не ответил (таймаут/недоступен), проверяем только эндпоинт модели или /status и выходим быстро
+  const quickFallbackPath = modelStatusPath && modelStatusPath !== '/' ? modelStatusPath : '/status';
   const candidatePaths = anyReachable
     ? Array.from(
         new Set([
+          ...(modelStatusPath && modelStatusPath.startsWith('/') && modelStatusPath !== '/' ? [modelStatusPath] : []),
           ...discoveredPaths.filter((p) => p.startsWith('/') && !p.includes('ws')),
           ...DEFAULT_TELEMETRY_PATHS
         ])
       ).filter((p) => p !== preferredEndpoint && p !== '/')
-    : ['/status'];
+    : [quickFallbackPath];
 
   for (const path of candidatePaths) {
     const res = await performLocalHttp(`${baseUrl}${path}`, {
@@ -602,6 +812,9 @@ export async function discoverAndReadBreweryTelemetry(
           baseUrl,
           testedEndpoints,
           discoveredPaths,
+          discoveredWsPaths,
+          discoveredControlPaths,
+          scannedScripts,
           rawRootSnippet,
           timestamp
         }
@@ -623,6 +836,9 @@ export async function discoverAndReadBreweryTelemetry(
       baseUrl,
       testedEndpoints,
       discoveredPaths,
+      discoveredWsPaths,
+      discoveredControlPaths,
+      scannedScripts,
       rawRootSnippet,
       timestamp
     }
@@ -631,14 +847,16 @@ export async function discoverAndReadBreweryTelemetry(
 
 /**
  * Отправка реальной управляющей команды на Wi-Fi контроллер пивоварни.
- * Честно возвращает accepted=true ТОЛЬКО если контроллер вернул HTTP 200..299.
+ * Честно возвращает accepted=true ТОЛЬКО если контроллер вернул HTTP 200..299
+ * И ответ НЕ является HTML-заглушкой (captive portal / index.html) и НЕ содержит ошибку API.
  */
 export async function sendBreweryCommand(
   ip: string,
   port: number,
   command: BreweryCommandType,
   payload: BreweryCommandPayload = {},
-  preferredControlEndpoint?: string
+  preferredControlEndpoint?: string,
+  discoveredControlPaths: string[] = []
 ): Promise<BreweryCommandResult> {
   const cleanHost = ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   const baseUrl = `http://${cleanHost}:${port}`;
@@ -654,38 +872,50 @@ export async function sendBreweryCommand(
   });
 
   const attempts: Array<{ path: string; method: 'POST' | 'GET'; body?: string }> = [];
+  const seenKeys = new Set<string>();
+  const addAttempt = (attempt: { path: string; method: 'POST' | 'GET'; body?: string }) => {
+    const key = `${attempt.method}:${attempt.path}`;
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      attempts.push(attempt);
+    }
+  };
 
   if (preferredControlEndpoint) {
-    attempts.push({ path: preferredControlEndpoint, method: 'POST', body: jsonBody });
+    addAttempt({ path: preferredControlEndpoint, method: 'POST', body: jsonBody });
+  }
+
+  for (const p of discoveredControlPaths) {
+    if (p.startsWith('/')) {
+      addAttempt({ path: p, method: 'POST', body: jsonBody });
+    }
   }
 
   if (command === 'load_recipe') {
-    attempts.push(
-      { path: '/api/recipe', method: 'POST', body: jsonBody },
-      { path: '/recipe', method: 'POST', body: jsonBody },
-      { path: '/automation.php', method: 'POST', body: jsonBody }
-    );
+    addAttempt({ path: '/api/recipe', method: 'POST', body: jsonBody });
+    addAttempt({ path: '/recipe', method: 'POST', body: jsonBody });
+    addAttempt({ path: '/automation.php', method: 'POST', body: jsonBody });
   } else {
-    attempts.push(
-      { path: '/api/control', method: 'POST', body: jsonBody },
-      { path: '/control', method: 'POST', body: jsonBody },
-      { path: '/cmd', method: 'POST', body: jsonBody }
-    );
+    addAttempt({ path: '/api/control', method: 'POST', body: jsonBody });
+    addAttempt({ path: '/control', method: 'POST', body: jsonBody });
+    addAttempt({ path: '/cmd', method: 'POST', body: jsonBody });
 
     // BrewManiacEx / классические GET-команды
     if (command === 'start') {
-      attempts.push({ path: '/button.php?code=start', method: 'GET' });
+      addAttempt({ path: '/button.php?code=start', method: 'GET' });
     } else if (command === 'stop') {
-      attempts.push({ path: '/button.php?code=stop', method: 'GET' });
+      addAttempt({ path: '/button.php?code=stop', method: 'GET' });
     } else if (command === 'heater') {
-      attempts.push({ path: `/control?heater=${payload.active ? 1 : 0}`, method: 'GET' });
+      addAttempt({ path: `/control?heater=${payload.active ? 1 : 0}`, method: 'GET' });
     } else if (command === 'pump') {
-      attempts.push({ path: `/control?pump=${payload.active ? 1 : 0}`, method: 'GET' });
+      addAttempt({ path: `/control?pump=${payload.active ? 1 : 0}`, method: 'GET' });
     }
   }
 
   let lastStatusCode: number | undefined;
   let lastError: string | undefined;
+  let lastRejectedReason: BreweryCommandResult['rejectedReason'];
+  let sawHtmlFallback = false;
 
   for (const attempt of attempts) {
     const res = await performLocalHttp(`${baseUrl}${attempt.path}`, {
@@ -697,6 +927,21 @@ export async function sendBreweryCommand(
     if (res.reachable) {
       lastStatusCode = res.statusCode;
       if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+        // Защита от ложного срабатывания на captive portal / SPA catch-all HTML (HTTP 200 + <html>)
+        if (isHtmlDocument(res.body)) {
+          sawHtmlFallback = true;
+          lastRejectedReason = 'html_fallback';
+          lastError = `Эндпоинт ${attempt.path} вернул HTML-страницу вместо подтверждения команды (прошивка не поддерживает этот API-маршрут)`;
+          continue;
+        }
+
+        const apiErr = isApiErrorPayload(res.body);
+        if (apiErr) {
+          lastRejectedReason = 'api_error';
+          lastError = `Контроллер отклонил команду на ${attempt.path}: ${apiErr}`;
+          continue;
+        }
+
         return {
           accepted: true,
           endpoint: attempt.path,
@@ -704,8 +949,10 @@ export async function sendBreweryCommand(
           responseSnippet: res.body.slice(0, 160)
         };
       }
+      lastRejectedReason = 'http_error';
       lastError = `HTTP ${res.statusCode ?? 'err'} на ${attempt.path}`;
     } else {
+      lastRejectedReason = 'network_error';
       lastError = res.error || `Нет ответа от ${attempt.path}`;
     }
   }
@@ -713,6 +960,9 @@ export async function sendBreweryCommand(
   return {
     accepted: false,
     statusCode: lastStatusCode,
-    error: lastError || 'Контроллер не принял команду через стандартные REST-эндпоинты'
+    rejectedReason: sawHtmlFallback ? 'html_fallback' : lastRejectedReason || 'network_error',
+    error: sawHtmlFallback
+      ? 'Автоматика вернула обычную HTML-страницу вместо API-подтверждения. Эта прошивка использует собственный протокол — управляйте через вкладку «Веб-пульт автоматики» или пришлите лог диагностики.'
+      : lastError || 'Контроллер не принял команду через стандартные REST-эндпоинты'
   };
 }

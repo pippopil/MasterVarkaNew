@@ -417,6 +417,8 @@ class MasterVarkaNativePlugin : Plugin() {
 
                 val statusCode = connection.responseCode
                 val durationMs = ((System.nanoTime() - startNanos) / 1_000_000L).toInt().coerceAtLeast(1)
+                val responseContentType = (connection.contentType ?: "").lowercase()
+                val isEventStream = responseContentType.contains("text/event-stream")
 
                 val stream = try {
                     if (statusCode in 200..399) connection.inputStream else connection.errorStream
@@ -426,15 +428,23 @@ class MasterVarkaNativePlugin : Plugin() {
 
                 val bodyBuilder = StringBuilder()
                 if (stream != null) {
-                    BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                        val buffer = CharArray(1024)
-                        var totalRead = 0
-                        while (totalRead < 32768) {
-                            val read = reader.read(buffer)
-                            if (read <= 0) break
-                            bodyBuilder.append(buffer, 0, read)
-                            totalRead += read
+                    try {
+                        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                            val buffer = CharArray(1024)
+                            var totalRead = 0
+                            while (totalRead < 65536) {
+                                val read = reader.read(buffer)
+                                if (read <= 0) break
+                                bodyBuilder.append(buffer, 0, read)
+                                totalRead += read
+                                // Для SSE-потока (EventSource) выходим сразу после получения первого полного data-фрейма
+                                if (isEventStream && bodyBuilder.contains("data:") && bodyBuilder.contains("\n")) {
+                                    break
+                                }
+                            }
                         }
+                    } catch (_: SocketTimeoutException) {
+                        // Если часть данных (например, SSE-фрейм) уже получена до таймаута чтения — сохраняем её
                     }
                 }
 

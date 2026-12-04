@@ -53,6 +53,7 @@ export interface UniholicDeviceInfo {
   lastErrorMessage?: string;
   failureReason?: 'unreachable' | 'timeout' | 'mixed_content' | 'refused' | 'network_offline';
   telemetryLinkState?: TelemetryLinkState;
+  commandAccessState?: 'verified' | 'unverified' | 'rejected';
   detectedEndpoint?: string;
   lastTelemetryAt?: string;
 }
