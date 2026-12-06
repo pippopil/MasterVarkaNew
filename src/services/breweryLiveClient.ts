@@ -6,7 +6,7 @@
 import { UniholicBrewStatus, UniholicHopTimer, UniholicPauseItem } from '../types/uniholic';
 import { isAndroidNative, nativeLocalHttpRequest } from './nativeBridge';
 import { parseBreweryAddress } from '../utils/breweryAddress';
-import { probeAndSyncHbproDevice } from './hbproClient';
+import { probeAndSyncHbproDevice, sendHbproDeviceCommand } from './hbproClient';
 
 export interface ParsedControllerTelemetry {
   currentTempC?: number;
@@ -77,6 +77,7 @@ export interface BreweryCommandResult {
   responseSnippet?: string;
   rejectedReason?: 'html_fallback' | 'api_error' | 'http_error' | 'network_error';
   error?: string;
+  telemetry?: ParsedControllerTelemetry;
 }
 
 interface HttpFetchResult {
@@ -656,7 +657,7 @@ export async function discoverAndReadBreweryTelemetry(
         ],
         discoveredPaths: ['/socket.io/?EIO=3&transport=polling'],
         discoveredWsPaths: [`ws://${parsedAddr.host}/socket.io/?EIO=3&transport=websocket`],
-        discoveredControlPaths: [],
+        discoveredControlPaths: hbproRes.mac ? [`hbpro:${hbproRes.mac}`] : [],
         scannedScripts: ['/js/dvc.min.js'],
         timestamp
       }
@@ -903,6 +904,12 @@ export async function sendBreweryCommand(
   preferredControlEndpoint?: string,
   discoveredControlPaths: string[] = []
 ): Promise<BreweryCommandResult> {
+  // Облачные устройства HBPro (01.hbpro.ru/device/<MAC>/) управляются по протоколу Socket.IO Engine.IO v3
+  const parsedAddress = parseBreweryAddress(ip, port);
+  if (parsedAddress.valid && parsedAddress.isHbproCloud) {
+    return sendHbproDeviceCommand(parsedAddress.fullUrl, command, payload);
+  }
+
   const cleanHost = ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   const baseUrl = `http://${cleanHost}:${port}`;
 

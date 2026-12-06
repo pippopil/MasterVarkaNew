@@ -3,9 +3,20 @@
  * Copyright (c) 2026 MasterVarka. All rights reserved.
  */
 
-import { ParsedControllerTelemetry } from './breweryLiveClient';
+import {
+  BreweryCommandPayload,
+  BreweryCommandResult,
+  BreweryCommandType,
+  ParsedControllerTelemetry
+} from './breweryLiveClient';
 import { isAndroidNative, nativeLocalHttpRequest } from './nativeBridge';
 import { parseBreweryAddress } from '../utils/breweryAddress';
+import {
+  buildHbproWireCommands,
+  DEFAULT_HBPRO_PINS,
+  encodeEngineIoTextPacket,
+  HbproPinConfig
+} from '../utils/hbproProtocol';
 import { UniholicBrewStatus } from '../types/uniholic';
 
 export interface HbproDeviceSyncResult {
@@ -19,10 +30,51 @@ export interface HbproDeviceSyncResult {
   error?: string;
 }
 
+// Распиновка по умолчанию импортируется из общего протокола hbproProtocol.ts
+
+function extractPinConfig(cfgObj: unknown, current: HbproPinConfig): HbproPinConfig {
+  if (!cfgObj || typeof cfgObj !== 'object' || Array.isArray(cfgObj)) return current;
+  const cfg = cfgObj as Record<string, unknown>;
+  const po = cfg.po as Record<string, unknown> | undefined;
+  if (!po || typeof po !== 'object') return current;
+  const next = { ...current };
+  const pumpNum = (po.pump as Record<string, unknown> | undefined)?.number;
+  const heatNum = (po.heat as Record<string, unknown> | undefined)?.number;
+  const valveNum = (po.valve as Record<string, unknown> | undefined)?.number;
+  if (typeof pumpNum === 'number' && Number.isInteger(pumpNum) && pumpNum >= 0) next.pumpPin = pumpNum;
+  if (typeof heatNum === 'number' && Number.isInteger(heatNum) && heatNum >= 0) next.heatPin = heatNum;
+  if (typeof valveNum === 'number' && Number.isInteger(valveNum) && valveNum >= 0) next.valvePin = valveNum;
+  return next;
+}
+
+function readTempFromHbproValue(rawTemp: unknown): number | undefined {
+  if (typeof rawTemp === 'number' && Number.isFinite(rawTemp)) {
+    return rawTemp;
+  }
+  if (Array.isArray(rawTemp)) {
+    // На реальном Uniholic при неподключённом/нулевом датчике приходит temp: [] — в HBPro это отображается как 0 °C
+    if (rawTemp.length === 0) return 0;
+    for (const item of rawTemp) {
+      if (typeof item === 'number' && Number.isFinite(item)) return item;
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        for (const key of ['t', 'temp', 'val', 'value', 'v', 'c', 'temperature']) {
+          const val = rec[key];
+          if (typeof val === 'number' && Number.isFinite(val)) return val;
+        }
+      }
+    }
+    return 0;
+  }
+  return undefined;
+}
+
 /**
  * Разбор пакетов Engine.IO v3 / Socket.IO v2 от сервера 01.hbpro.ru.
- * Примеры фреймов:
- *   42["/dvc/online",[{"mac":"5CCF7F01691D","online":true}]]
+ * Реальные фреймы HBPro:
+ *   42["/dvc/online",[{"mac":"F4CFA2F60274","online":true}]]
+ *   42["m",{"cfg":{"po":{"pump":{"number":1},"heat":{"number":3},"valve":{"number":2}}}}]
+ *   42["m",{"st":{"Stage":0,"StageString":"Stage_No","temp":[],"po":[{"isOn":0},...],"brewbeer_paused":0,"bresenhamIsOn":0}}]
  *   42["dvc",{"mac":"F4CFA2F60274","st":{"t":[24.5],"p":1,"h":1,"s":0}}]
  */
 export function parseHbproSocketFrames(rawPayload: string): {
@@ -90,6 +142,17 @@ export function parseHbproSocketFrames(rawPayload: string): {
   let online: boolean | undefined;
   let mac: string | undefined;
   let telemetry: ParsedControllerTelemetry | undefined;
+  let pinConfig: HbproPinConfig = { ...DEFAULT_HBPRO_PINS };
+
+  // Сначала извлекаем распиновку из cfg (если пришла в одном из фреймов "m")
+  for (const ev of events) {
+    if (ev.data && typeof ev.data === 'object' && !Array.isArray(ev.data)) {
+      const obj = ev.data as Record<string, unknown>;
+      if (obj.cfg) {
+        pinConfig = extractPinConfig(obj.cfg, pinConfig);
+      }
+    }
+  }
 
   for (const ev of events) {
     if (ev.event === '/dvc/online' && Array.isArray(ev.data)) {
@@ -98,10 +161,21 @@ export function parseHbproSocketFrames(rawPayload: string): {
         if (typeof item.mac === 'string') mac = item.mac.toUpperCase();
         if (typeof item.online === 'boolean') online = item.online;
       }
-    } else if (ev.event === 'dvc' || ev.event === '/dvc/data' || ev.event === '/dvc/state') {
-      const extracted = extractHbproTelemetryFromObject(ev.data);
+    } else if (
+      ev.event === 'm' ||
+      ev.event === 'dvc' ||
+      ev.event === '/dvc/data' ||
+      ev.event === '/dvc/state'
+    ) {
+      const extracted = extractHbproTelemetryFromObject(ev.data, pinConfig);
       if (extracted) {
-        telemetry = extracted;
+        telemetry = telemetry
+          ? {
+              ...telemetry,
+              ...extracted,
+              rawFieldsCount: Math.max(telemetry.rawFieldsCount, extracted.rawFieldsCount)
+            }
+          : extracted;
         if (online === undefined) online = true;
       }
       if (ev.data && typeof ev.data === 'object' && !Array.isArray(ev.data)) {
@@ -117,51 +191,56 @@ export function parseHbproSocketFrames(rawPayload: string): {
   return { online, mac, telemetry, events };
 }
 
-function mapHbproBrewStage(stageNum: unknown): UniholicBrewStatus | undefined {
+function mapHbproBrewStage(stageNum: unknown, isPaused?: unknown): UniholicBrewStatus | undefined {
+  if (isPaused === 1 || isPaused === true) return 'paused';
   if (typeof stageNum !== 'number' || !Number.isFinite(stageNum)) return undefined;
   switch (stageNum) {
     case 0:
       return 'idle';
     case 1:
-      return 'heating_strike';
     case 2:
-      return 'wait_malt_add';
     case 3:
+      return 'heating_strike';
     case 4:
-      return 'mashing';
     case 5:
-      return 'wait_sparge';
+      return 'wait_malt_add';
     case 6:
-      return 'heating_boil';
+      return 'mashing';
     case 7:
-      return 'boiling';
     case 8:
-      return 'whirlpool';
+      return 'wait_sparge';
     case 9:
+      return 'heating_boil';
+    case 10:
+      return 'boiling';
+    case 11:
+    case 12:
+    case 13:
+    case 14:
+      return 'whirlpool';
+    case 15:
+    case 16:
+    case 17:
       return 'finished';
     default:
       return undefined;
   }
 }
 
-export function extractHbproTelemetryFromObject(data: unknown): ParsedControllerTelemetry | null {
+export function extractHbproTelemetryFromObject(
+  data: unknown,
+  pinConfig: HbproPinConfig = DEFAULT_HBPRO_PINS
+): ParsedControllerTelemetry | null {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
   const root = data as Record<string, unknown>;
+  const resolvedPins = root.cfg ? extractPinConfig(root.cfg, pinConfig) : pinConfig;
   const st = (root.st || root.state || root) as Record<string, unknown>;
   if (!st || typeof st !== 'object') return null;
 
-  let currentTempC: number | undefined;
-  const rawTemp = st.temp ?? st.t ?? st.temperature;
-  if (typeof rawTemp === 'number' && Number.isFinite(rawTemp)) {
-    currentTempC = rawTemp;
-  } else if (Array.isArray(rawTemp) && rawTemp.length > 0) {
-    const first = rawTemp[0];
-    if (typeof first === 'number' && Number.isFinite(first)) {
-      currentTempC = first;
-    } else if (first && typeof first === 'object' && typeof (first as Record<string, unknown>).v === 'number') {
-      currentTempC = (first as Record<string, unknown>).v as number;
-    }
-  }
+  // Если пришёл только объект cfg без st/po — телеметрии в этом фрейме нет
+  if (root.cfg && !root.st && !root.state && !root.po) return null;
+
+  const currentTempC = readTempFromHbproValue(st.temp ?? st.t ?? st.temperature);
 
   let pumpActive: boolean | undefined;
   const rawPump = st.pump_on ?? st.pump ?? st.p;
@@ -179,10 +258,29 @@ export function extractHbproTelemetryFromObject(data: unknown): ParsedController
     heaterPwmPercent = rawHeat > 1 ? Math.min(100, Math.round(rawHeat)) : rawHeat > 0 ? 100 : 0;
   }
 
+  // Реальный формат HBPro Uniholic: st.po = [{ isOn: 0|1, time_last_change: ... }, ...]
+  if (Array.isArray(st.po)) {
+    const pumpOut = st.po[resolvedPins.pumpPin] as Record<string, unknown> | undefined;
+    const heatOut = st.po[resolvedPins.heatPin] as Record<string, unknown> | undefined;
+    if (pumpActive === undefined && pumpOut && typeof pumpOut === 'object' && 'isOn' in pumpOut) {
+      pumpActive = Boolean(pumpOut.isOn);
+    }
+    if (heaterActive === undefined && heatOut && typeof heatOut === 'object' && 'isOn' in heatOut) {
+      const heatOn = Boolean(heatOut.isOn) || Boolean(st.bresenhamIsOn);
+      heaterActive = heatOn;
+      heaterPwmPercent = heatOn ? 100 : 0;
+    }
+  }
+
+  if (heaterActive === undefined && typeof st.bresenhamIsOn === 'number') {
+    heaterActive = st.bresenhamIsOn > 0;
+    heaterPwmPercent = heaterActive ? 100 : 0;
+  }
+
   const brew = (st.brew && typeof st.brew === 'object' ? st.brew : undefined) as
     | Record<string, unknown>
     | undefined;
-  const status = mapHbproBrewStage(brew?.stage ?? st.s ?? st.stage);
+  const status = mapHbproBrewStage(brew?.stage ?? st.Stage ?? st.stage ?? st.s, st.brewbeer_paused);
 
   let rawFieldsCount = 0;
   if (currentTempC !== undefined) rawFieldsCount++;
@@ -282,18 +380,15 @@ export async function probeAndSyncHbproDevice(
   const host = parsed.host;
   const mac = parsed.hbproMac;
 
-  // В HTTPS веб-браузере (не Android APK) браузер блокирует HTTP к 01.hbpro.ru (Mixed Content) — идём через серверный прокси
-  const shouldPreferProxy =
-    !isAndroidNative() &&
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:';
+  // В веб-браузере (не Android APK) сначала идём через серверный прокси (устраняет CORS и Mixed Content)
+  const shouldPreferProxy = !isAndroidNative() && typeof window !== 'undefined';
 
   if (shouldPreferProxy) {
     const proxyRes = await queryHbproViaBackendProxy(host, mac, timeoutMs);
     if (proxyRes) return proxyRes;
   }
 
-  // Прямой Engine.IO v3 polling handshake (Android APK / HTTP браузер)
+  // Прямой Engine.IO v3 polling handshake (Android APK или fallback)
   const directRes = await queryHbproDirectly(host, mac, timeoutMs);
   if (directRes.reachable) {
     return directRes;
@@ -367,12 +462,26 @@ async function queryHbproDirectly(
     timeoutMs: Math.min(timeoutMs, 2500)
   });
 
-  const pollRes = await hbproHttp(`${base}&sid=${encodeURIComponent(sid)}&t=${Date.now()}`, {
+  const pollRes1 = await hbproHttp(`${base}&sid=${encodeURIComponent(sid)}&t=${Date.now()}`, {
     method: 'GET',
     timeoutMs: Math.min(timeoutMs, 2500)
   });
 
-  const parsed = parseHbproSocketFrames(pollRes.body);
+  let combinedPayload = pollRes1.body || '';
+  let parsed = parseHbproSocketFrames(combinedPayload);
+
+  // На реальном Uniholic пакет "m" со st (temp/po/Stage) часто приходит сразу вслед за /dvc/online + cfg
+  if (parsed.online !== false && !parsed.telemetry) {
+    const pollRes2 = await hbproHttp(`${base}&sid=${encodeURIComponent(sid)}&t=${Date.now()}`, {
+      method: 'GET',
+      timeoutMs: Math.min(timeoutMs, 1600)
+    });
+    if (pollRes2.ok && pollRes2.body) {
+      combinedPayload += '\n' + pollRes2.body;
+      parsed = parseHbproSocketFrames(combinedPayload);
+    }
+  }
+
   const pingMs = Math.max(1, Math.round(performance.now() - start));
 
   return {
@@ -428,4 +537,209 @@ async function queryHbproViaBackendProxy(
     clearTimeout(timer);
     return null;
   }
+}
+
+/**
+ * Отправка управляющей команды (насос, ТЭН, старт/пауза/стоп, загрузка рецепта)
+ * на контроллер Uniholic через облачный портал HBPro (01.hbpro.ru).
+ */
+export async function sendHbproDeviceCommand(
+  addressInput: string,
+  command: BreweryCommandType,
+  payload: BreweryCommandPayload = {},
+  timeoutMs = 5000
+): Promise<BreweryCommandResult & { telemetry?: ParsedControllerTelemetry }> {
+  const parsed = parseBreweryAddress(addressInput, 80);
+  if (!parsed.valid || !parsed.isHbproCloud) {
+    return {
+      accepted: false,
+      rejectedReason: 'api_error',
+      error: 'Некорректный адрес облака HBPro'
+    };
+  }
+
+  const host = parsed.host;
+  const mac = parsed.hbproMac;
+  if (!mac) {
+    return {
+      accepted: false,
+      rejectedReason: 'api_error',
+      error:
+        'Для отправки команд через HBPro нужна полная QR-ссылка с 12-значным MAC устройства (например http://01.hbpro.ru/device/F4CFA2F60274/).'
+    };
+  }
+
+  // В веб-браузере (не Android APK) всегда идём через серверный прокси (устраняет CORS, Mixed Content и потерю cookie io)
+  const shouldPreferProxy = !isAndroidNative() && typeof window !== 'undefined';
+
+  if (shouldPreferProxy) {
+    const proxyRes = await sendHbproCommandViaBackendProxy(host, mac, command, payload, timeoutMs);
+    if (proxyRes) return proxyRes;
+  }
+
+  const directRes = await sendHbproCommandDirectly(host, mac, command, payload, timeoutMs);
+  if (directRes.accepted) return directRes;
+
+  return directRes;
+}
+
+async function sendHbproCommandViaBackendProxy(
+  host: string,
+  mac: string,
+  command: BreweryCommandType,
+  payload: BreweryCommandPayload,
+  timeoutMs: number
+): Promise<(BreweryCommandResult & { telemetry?: ParsedControllerTelemetry }) | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch('/api/uniholic/hbpro/command', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host, mac, command, payload }),
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    const data = (await res.json().catch(() => null)) as
+      | (BreweryCommandResult & { telemetry?: ParsedControllerTelemetry })
+      | null;
+    if (!data) return null;
+    return {
+      accepted: Boolean(data.accepted),
+      endpoint: data.endpoint || `hbpro:${mac}`,
+      statusCode: data.statusCode ?? res.status,
+      responseSnippet: data.responseSnippet,
+      rejectedReason: data.accepted ? undefined : res.ok ? 'api_error' : 'http_error',
+      error: data.error,
+      telemetry: data.telemetry
+    };
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
+async function sendHbproCommandDirectly(
+  host: string,
+  mac: string,
+  command: BreweryCommandType,
+  payload: BreweryCommandPayload,
+  timeoutMs: number
+): Promise<BreweryCommandResult & { telemetry?: ParsedControllerTelemetry }> {
+  const base = `http://${host}/socket.io/?EIO=3&transport=polling`;
+  const openRes = await hbproHttp(`${base}&t=${Date.now()}`, {
+    method: 'GET',
+    timeoutMs: Math.min(timeoutMs, 3000)
+  });
+
+  const sidMatch = openRes.body.match(/"sid":"([^"]+)"/);
+  if (!openRes.ok || !sidMatch) {
+    return {
+      accepted: false,
+      statusCode: openRes.statusCode,
+      rejectedReason: 'network_error',
+      error: openRes.error || `Сервер HBPro (${host}) не открыл сессию управления`
+    };
+  }
+
+  const sid = sidMatch[1];
+
+  // Подписываемся, чтобы проверить online, получить распиновку выходов (cfg.po) и вычитать начальный burst
+  const initBatch =
+    encodeEngineIoTextPacket(`42["/dvc/mac",{"mac":"${mac}","h":false}]`) +
+    encodeEngineIoTextPacket(`42["/dvc/online",["${mac}"]]`) +
+    encodeEngineIoTextPacket(`42["dvc",{"mac":"${mac}","c":{"t":199}}]`);
+
+  await hbproHttp(`${base}&sid=${encodeURIComponent(sid)}&t=${Date.now()}`, {
+    method: 'POST',
+    body: initBatch,
+    timeoutMs: Math.min(timeoutMs, 2500)
+  });
+
+  let initCombined = '';
+  let initParsed = parseHbproSocketFrames('');
+  let discoveredPins: HbproPinConfig = { ...DEFAULT_HBPRO_PINS };
+  let hasCfg = false;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const poll = await hbproHttp(`${base}&sid=${encodeURIComponent(sid)}&t=${Date.now()}`, {
+      method: 'GET',
+      timeoutMs: Math.min(timeoutMs, attempt === 0 ? 2000 : 1200)
+    });
+    if (poll.ok && poll.body) {
+      initCombined += '\n' + poll.body;
+      initParsed = parseHbproSocketFrames(initCombined);
+      for (const ev of initParsed.events) {
+        if (ev.data && typeof ev.data === 'object' && !Array.isArray(ev.data)) {
+          const obj = ev.data as Record<string, unknown>;
+          if (obj.cfg) {
+            discoveredPins = extractPinConfig(obj.cfg, discoveredPins);
+            hasCfg = true;
+          }
+        }
+      }
+    }
+    if (initParsed.online === false || hasCfg) break;
+  }
+
+  if (initParsed.online === false) {
+    return {
+      accepted: false,
+      statusCode: 503,
+      rejectedReason: 'api_error',
+      error: `Контроллер Uniholic_${mac.slice(-6)} сейчас offline в облаке HBPro`
+    };
+  }
+
+  const built = buildHbproWireCommands(command, payload, discoveredPins);
+  if (!built.ok) {
+    return {
+      accepted: false,
+      rejectedReason: 'api_error',
+      error: built.error
+    };
+  }
+
+  const cmdBatch = built.commands
+    .map(c => {
+      const cPayload = c.p !== undefined ? { t: c.t, p: c.p } : { t: c.t };
+      return encodeEngineIoTextPacket(`42["dvc",${JSON.stringify({ mac, c: cPayload })}]`);
+    })
+    .join('');
+
+  const cmdRes = await hbproHttp(`${base}&sid=${encodeURIComponent(sid)}&t=${Date.now()}`, {
+    method: 'POST',
+    body: cmdBatch,
+    timeoutMs: Math.min(timeoutMs, 2500)
+  });
+
+  if (!cmdRes.ok || cmdRes.body.trim().toLowerCase() !== 'ok') {
+    return {
+      accepted: false,
+      statusCode: cmdRes.statusCode,
+      rejectedReason: 'http_error',
+      error: cmdRes.error || `Сервер HBPro отклонил команду (HTTP ${cmdRes.statusCode ?? 'err'})`
+    };
+  }
+
+  // Читаем только свежее подтверждение ПОСЛЕ команды (не возвращаем устаревший initParsed.telemetry)
+  let freshTelemetry: ParsedControllerTelemetry | undefined;
+  const afterPoll = await hbproHttp(`${base}&sid=${encodeURIComponent(sid)}&t=${Date.now()}`, {
+    method: 'GET',
+    timeoutMs: Math.min(timeoutMs, 1500)
+  });
+  if (afterPoll.ok && afterPoll.body) {
+    const afterParsed = parseHbproSocketFrames(afterPoll.body);
+    if (afterParsed.telemetry) {
+      freshTelemetry = afterParsed.telemetry;
+    }
+  }
+
+  return {
+    accepted: true,
+    endpoint: `hbpro:${mac}`,
+    statusCode: 200,
+    responseSnippet: `HBPro cmd(${built.commands.map(c => c.t).join(',')}) -> ok`,
+    telemetry: freshTelemetry
+  };
 }

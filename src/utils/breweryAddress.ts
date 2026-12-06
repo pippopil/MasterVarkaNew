@@ -186,7 +186,7 @@ export function parseBreweryAddress(rawInput: string, fallbackPort = 80): Parsed
 }
 
 /**
- * Возвращает полный URL для открытия родного веб-интерфейса (iframe или кнопка «В браузере»)
+ * Возвращает полный URL для открытия родного веб-интерфейса (кнопка «В браузере» или прямой Android WebView)
  * без обрезания пути (например сохраняет http://01.hbpro.ru/device/F4CFA2F60274/).
  */
 export function buildBreweryWebConsoleUrl(
@@ -202,3 +202,30 @@ export function buildBreweryWebConsoleUrl(
   const cleanHost = (ipOrUrl || '192.168.4.1').trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   return `http://${cleanHost}:${port || 80}/`;
 }
+
+/**
+ * Возвращает URL для встроенного <iframe> «Веб-пульт автоматики».
+ * В веб-браузере (HTTPS / PWA) адреса *.hbpro.ru проксируются через same-origin `/api/hbpro-web/:host/...`,
+ * чтобы браузер не блокировал HTTP-фрейм по политике Mixed Content (у 01.hbpro.ru просрочен TLS-сертификат).
+ * В Android APK (Capacitor WebView с MIXED_CONTENT_ALWAYS_ALLOW) используется прямой URL.
+ */
+export function buildEmbeddedBreweryConsoleUrl(
+  ipOrUrl: string,
+  port = 80,
+  explicitWebUrl?: string,
+  options?: { isNativeAndroid?: boolean }
+): string {
+  const preferred = explicitWebUrl?.trim() || ipOrUrl?.trim() || '192.168.4.1';
+  const parsed = parseBreweryAddress(preferred, port);
+  if (parsed.valid && parsed.isHbproCloud && !options?.isNativeAndroid) {
+    let search = '';
+    try {
+      search = new URL(parsed.fullUrl).search || '';
+    } catch {
+      search = '';
+    }
+    return `/api/hbpro-web/${parsed.host}${parsed.basePath}${search}`;
+  }
+  return buildBreweryWebConsoleUrl(ipOrUrl, port, explicitWebUrl);
+}
+

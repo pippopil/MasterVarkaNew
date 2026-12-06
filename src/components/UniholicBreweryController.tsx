@@ -49,7 +49,12 @@ import {
   resolveControllerConnectionBadge,
   evaluateTelemetryPollOutcome
 } from '../utils/controllerConnectionState';
-import { buildBreweryWebConsoleUrl, parseBreweryAddress } from '../utils/breweryAddress';
+import {
+  buildBreweryWebConsoleUrl,
+  buildEmbeddedBreweryConsoleUrl,
+  parseBreweryAddress
+} from '../utils/breweryAddress';
+import { isAndroidNative } from '../services/nativeBridge';
 import {
   Cpu,
   Flame,
@@ -204,6 +209,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
   const [viewMode, setViewMode] = useState<'panel' | 'web_console'>('panel');
   const [webConsoleKey, setWebConsoleKey] = useState(0);
   const [commandFeedback, setCommandFeedback] = useState<{ type: 'ok' | 'warn'; text: string } | null>(null);
+  const [pendingCommand, setPendingCommand] = useState<BreweryCommandType | null>(null);
   const [telemetryDataError, setTelemetryDataError] = useState<string | null>(null);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
 
@@ -213,6 +219,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
   const discoveredControlPathsRef = useRef<string[]>([]);
   const pollErrorCountRef = useRef<number>(0);
   const wsInvalidFrameCountRef = useRef<number>(0);
+  const lastCommandSentAtRef = useRef<number>(0);
 
   // Единый синхронизатор профиля пивоварни (activeBrewery + localStorage + device),
   // чтобы режим (Wi-Fi / Симулятор) и IP-адрес никогда не расходились между кнопками и после перезагрузки
@@ -270,11 +277,18 @@ export const UniholicBreweryController: React.FC<Props> = ({
       return;
     }
 
-    const nextBreweryMode = activeBrewery.connectionMode === 'sta' ? 'sta' : 'ap';
+    const parsedCurrent = parseBreweryAddress(activeBrewery.webUrl || activeBrewery.ip, activeBrewery.port || 80);
+    const nextBreweryMode =
+      parsedCurrent.valid && parsedCurrent.isHbproCloud
+        ? 'hbpro_cloud'
+        : activeBrewery.connectionMode === 'sta'
+        ? 'sta'
+        : 'ap';
     const updated = persistActiveBreweryPatch({ connectionMode: nextBreweryMode });
+    const targetAddr = updated.webUrl || updated.ip;
     setDevice(prev => ({
       ...prev,
-      activeIp: updated.ip,
+      activeIp: targetAddr,
       connectionMode: 'real',
       isConnected: false,
       connectionStatus: 'connecting',
@@ -293,7 +307,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
       hasRealTelemetry: false
     }));
     if (triggerCheck) {
-      void handleCheckConnection(updated.ip, 'real', true);
+      void handleCheckConnection(targetAddr, 'real', true);
     }
   };
 
@@ -528,6 +542,12 @@ export const UniholicBreweryController: React.FC<Props> = ({
     activeBrewery.ip,
     activeBrewery.port || 80,
     activeBrewery.webUrl
+  );
+  const embeddedWebConsoleUrl = buildEmbeddedBreweryConsoleUrl(
+    activeBrewery.ip,
+    activeBrewery.port || 80,
+    activeBrewery.webUrl,
+    { isNativeAndroid: isAndroidNative() }
   );
 
   // Подключение по QR-коду / ссылке HBPro (например http://01.hbpro.ru/device/F4CFA2F60274/)
@@ -786,13 +806,16 @@ export const UniholicBreweryController: React.FC<Props> = ({
     // 3. Периодический HTTP-опрос только если эндпоинт уже обнаружен (чтобы не перегружать ESP8266)
     const pollInterval = setInterval(async () => {
       if (isCancelled || !detectedTelemetryEndpointRef.current) return;
+      // Не перебиваем только что отправленную команду устаревшим фоновым опросом
+      const pollStartedAt = Date.now();
+      if (pollStartedAt - lastCommandSentAtRef.current < 2000) return;
       const syncRes = await discoverAndReadBreweryTelemetry(
         isHbproCloud ? parsedLoopAddr.fullUrl : cleanHost,
         port,
         isHbproCloud ? undefined : detectedTelemetryEndpointRef.current,
         2200
       );
-      if (isCancelled) return;
+      if (isCancelled || pollStartedAt < lastCommandSentAtRef.current) return;
       const outcome = evaluateTelemetryPollOutcome({
         consecutiveFailures: pollErrorCountRef.current,
         telemetryOk: Boolean(syncRes.telemetryOk && syncRes.telemetry),
@@ -839,7 +862,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
         } catch {}
       }
     };
-  }, [device.connectionMode, device.connectionStatus, activeBrewery.ip, activeBrewery.port, reconnectAttempt]);
+  }, [device.connectionMode, device.connectionStatus, activeBrewery.ip, activeBrewery.webUrl, activeBrewery.port, reconnectAttempt]);
 
   // Отправка реальной управляющей команды на автоматику (честно проверяет ответ контроллера)
   const dispatchRealCommand = async (
@@ -853,18 +876,41 @@ export const UniholicBreweryController: React.FC<Props> = ({
       return;
     }
 
-    const res = await sendBreweryCommand(
-      activeBrewery.ip,
-      activeBrewery.port || 80,
-      command,
-      payload,
-      activeControlEndpointRef.current,
-      discoveredControlPathsRef.current
+    if (pendingCommand) {
+      return;
+    }
+
+    const candidates = [activeBrewery.webUrl, activeBrewery.ip, device.activeIp].filter(
+      (v): v is string => Boolean(v && v.trim())
     );
+    const hbproCandidate = candidates.find(c => parseBreweryAddress(c, activeBrewery.port || 80).isHbproCloud);
+    const targetAddress = hbproCandidate || activeBrewery.webUrl || activeBrewery.ip;
+
+    const cmdStartedAt = Date.now();
+    lastCommandSentAtRef.current = cmdStartedAt;
+    setPendingCommand(command);
+
+    let res: Awaited<ReturnType<typeof sendBreweryCommand>>;
+    try {
+      res = await sendBreweryCommand(
+        targetAddress,
+        activeBrewery.port || 80,
+        command,
+        payload,
+        activeControlEndpointRef.current,
+        discoveredControlPathsRef.current
+      );
+    } finally {
+      setPendingCommand(null);
+    }
 
     if (res.accepted) {
+      lastCommandSentAtRef.current = Date.now();
       activeControlEndpointRef.current = res.endpoint;
       onAccepted();
+      if (res.telemetry) {
+        applyParsedTelemetry(res.telemetry);
+      }
       setDevice(prev => ({
         ...prev,
         commandAccessState: 'verified'
@@ -874,19 +920,22 @@ export const UniholicBreweryController: React.FC<Props> = ({
         text: `${successLabel} — подтверждено автоматикой (${res.endpoint}, HTTP ${res.statusCode}).`
       });
       setTimeout(() => setCommandFeedback(null), 4500);
-      // Через 400 мс перечитываем реальное состояние датчиков
+      // Через 1200 мс перечитываем реальное состояние датчиков и реле после обработки контроллером
+      const confirmTimestamp = lastCommandSentAtRef.current;
       setTimeout(() => {
-        if (detectedTelemetryEndpointRef.current) {
+        if (detectedTelemetryEndpointRef.current && lastCommandSentAtRef.current === confirmTimestamp) {
           discoverAndReadBreweryTelemetry(
-            activeBrewery.ip,
+            targetAddress,
             activeBrewery.port || 80,
             detectedTelemetryEndpointRef.current,
-            2000
+            2500
           ).then(r => {
-            if (r.telemetryOk && r.telemetry) applyParsedTelemetry(r.telemetry);
+            if (r.telemetryOk && r.telemetry && lastCommandSentAtRef.current === confirmTimestamp) {
+              applyParsedTelemetry(r.telemetry);
+            }
           });
         }
-      }, 400);
+      }, 1200);
     } else {
       if (settings.soundAlerts) playControllerBeep(550, 0.2, 1);
       setDevice(prev => ({
@@ -1097,6 +1146,28 @@ export const UniholicBreweryController: React.FC<Props> = ({
 
   // Управление процессом (в реальном режиме отправляет реальную команду и НЕ имитирует старт при отказе)
   const handleStartBrew = () => {
+    // Если варка на паузе или ждёт подтверждения этапа (засыпь/промывка), на Uniholic продолжение — это 0x16 (pause/next_stage)
+    if (
+      telemetry.status === 'paused' ||
+      telemetry.status === 'wait_malt_add' ||
+      telemetry.status === 'wait_sparge'
+    ) {
+      void dispatchRealCommand(
+        'pause',
+        {},
+        () => {
+          playControllerBeep(1800, 0.15, 2);
+          setTelemetry(prev => ({
+            ...prev,
+            status: prev.status === 'wait_malt_add' ? 'mashing' : 'heating_strike'
+          }));
+          setShowMaltAlert(false);
+        },
+        'Продолжение варки'
+      );
+      return;
+    }
+
     void dispatchRealCommand(
       'start',
       { targetTempC: telemetry.targetTempC },
@@ -1104,7 +1175,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
         playControllerBeep(1800, 0.15, 2);
         setTelemetry(prev => ({
           ...prev,
-          status: prev.status === 'wait_malt_add' ? 'mashing' : 'heating_strike',
+          status: 'heating_strike',
           heaterActive: true,
           heaterPwmPercent: 100
         }));
@@ -1787,13 +1858,13 @@ export const UniholicBreweryController: React.FC<Props> = ({
             <div className="flex items-center gap-2">
               <Terminal className="w-4 h-4 text-amber-500" />
               <span className="text-xs font-black uppercase tracking-wider text-stone-800 dark:text-stone-200">
-                Диагностика протокола ({activeBrewery.ip}:{activeBrewery.port || 80})
+                Диагностика протокола ({parsedActiveAddress.displayLabel || `${activeBrewery.ip}:${activeBrewery.port || 80}`})
               </span>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => handleCheckConnection(activeBrewery.ip, 'real', true)}
+                onClick={() => handleCheckConnection(activeBrewery.webUrl || activeBrewery.ip, 'real', true)}
                 disabled={isTestingConnection}
                 className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50"
               >
@@ -1896,8 +1967,8 @@ export const UniholicBreweryController: React.FC<Props> = ({
             </div>
           </div>
           <iframe
-            key={`${webConsoleUrl}-${webConsoleKey}`}
-            src={webConsoleUrl}
+            key={`${embeddedWebConsoleUrl}-${webConsoleKey}`}
+            src={embeddedWebConsoleUrl}
             title={`Веб-пульт ${activeBrewery.name}`}
             className="w-full h-[65vh] min-h-[420px] bg-white"
           />
@@ -2185,7 +2256,8 @@ export const UniholicBreweryController: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={handleToggleHeater}
-                  className={`flex-1 rounded-2xl border-2 p-2.5 sm:p-3 transition-all cursor-pointer flex flex-col justify-between relative overflow-hidden group select-none min-w-0 ${
+                  disabled={pendingCommand !== null}
+                  className={`flex-1 rounded-2xl border-2 p-2.5 sm:p-3 transition-all cursor-pointer flex flex-col justify-between relative overflow-hidden group select-none min-w-0 disabled:opacity-60 ${
                     telemetry.heaterActive
                       ? 'bg-gradient-to-br from-red-600 via-rose-600 to-red-700 border-red-300 text-white shadow-xl shadow-red-600/50 scale-[1.02]'
                       : 'bg-[#091e38] hover:bg-[#0e2a4e] border-blue-500/30 text-blue-200'
@@ -2201,7 +2273,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
                         ? 'bg-white text-red-700 font-black'
                         : 'bg-black/30 text-blue-300'
                     }`}>
-                      {telemetry.heaterActive ? 'ВКЛ' : 'ВЫКЛ'}
+                      {pendingCommand === 'heater' ? '...' : telemetry.heaterActive ? 'ВКЛ' : 'ВЫКЛ'}
                     </span>
                   </div>
 
@@ -2224,7 +2296,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
                   </div>
 
                   <div className="text-[9px] sm:text-[10px] opacity-70 text-left font-medium truncate">
-                    Ручное переключение
+                    {pendingCommand === 'heater' ? 'Отправка команды...' : 'Ручное переключение'}
                   </div>
                 </button>
 
@@ -2232,7 +2304,8 @@ export const UniholicBreweryController: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={handleTogglePump}
-                  className={`flex-1 rounded-2xl border-2 p-2.5 sm:p-3 transition-all cursor-pointer flex flex-col justify-between relative overflow-hidden group select-none min-w-0 ${
+                  disabled={pendingCommand !== null}
+                  className={`flex-1 rounded-2xl border-2 p-2.5 sm:p-3 transition-all cursor-pointer flex flex-col justify-between relative overflow-hidden group select-none min-w-0 disabled:opacity-60 ${
                     telemetry.pumpActive
                       ? 'bg-gradient-to-br from-cyan-600 via-teal-600 to-blue-700 border-cyan-300 text-white shadow-xl shadow-cyan-600/50 scale-[1.02]'
                       : 'bg-[#091e38] hover:bg-[#0e2a4e] border-blue-500/30 text-blue-200'
@@ -2248,7 +2321,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
                         ? 'bg-white text-cyan-800 font-black'
                         : 'bg-black/30 text-blue-300'
                     }`}>
-                      {telemetry.pumpActive ? 'РАБОТАЕТ' : 'ВЫКЛ'}
+                      {pendingCommand === 'pump' ? '...' : telemetry.pumpActive ? 'РАБОТАЕТ' : 'ВЫКЛ'}
                     </span>
                   </div>
 
@@ -2271,7 +2344,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
                   </div>
 
                   <div className="text-[9px] sm:text-[10px] opacity-70 text-left font-medium truncate">
-                    Переключение помпы
+                    {pendingCommand === 'pump' ? 'Отправка команды...' : 'Переключение помпы'}
                   </div>
                 </button>
               </div>
@@ -2282,8 +2355,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
               {/* Главная кнопка: Старт / Пауза */}
               <button
                 type="button"
+                disabled={pendingCommand !== null}
                 onClick={telemetry.status === 'idle' || telemetry.status === 'paused' ? handleStartBrew : handlePauseBrew}
-                className={`py-2.5 sm:py-3 px-2 sm:px-3.5 rounded-xl border flex items-center justify-center gap-1.5 sm:gap-2 font-black text-xs sm:text-sm transition-transform active:scale-95 cursor-pointer shadow-md min-w-0 truncate ${
+                className={`py-2.5 sm:py-3 px-2 sm:px-3.5 rounded-xl border flex items-center justify-center gap-1.5 sm:gap-2 font-black text-xs sm:text-sm transition-transform active:scale-95 cursor-pointer shadow-md min-w-0 truncate disabled:opacity-60 ${
                   telemetry.status === 'idle' || telemetry.status === 'paused'
                     ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white shadow-emerald-700/40'
                     : 'bg-amber-600 hover:bg-amber-500 border-amber-400 text-white shadow-amber-700/40'
@@ -2293,12 +2367,12 @@ export const UniholicBreweryController: React.FC<Props> = ({
                 {telemetry.status === 'idle' || telemetry.status === 'paused' ? (
                   <>
                     <Play className="w-5 h-5 fill-white shrink-0" />
-                    <span>СТАРТ ВАРКИ</span>
+                    <span>{pendingCommand === 'start' ? 'ЗАПУСК...' : telemetry.status === 'paused' ? 'ПРОДОЛЖИТЬ' : 'СТАРТ ВАРКИ'}</span>
                   </>
                 ) : (
                   <>
                     <Pause className="w-5 h-5 fill-white shrink-0" />
-                    <span>ПАУЗА</span>
+                    <span>{pendingCommand === 'pause' ? 'ПАУЗА...' : 'ПАУЗА'}</span>
                   </>
                 )}
               </button>
