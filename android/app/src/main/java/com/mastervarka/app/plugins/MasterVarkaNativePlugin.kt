@@ -312,6 +312,14 @@ class MasterVarkaNativePlugin : Plugin() {
         return false
     }
 
+    private fun isAllowedHbproHost(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase()
+        if (host == "hbpro.ru") return true
+        if (!host.endsWith(".hbpro.ru")) return false
+        val sub = host.removeSuffix(".hbpro.ru")
+        return sub.isNotEmpty() && sub.all { it.isLetterOrDigit() || it == '-' }
+    }
+
     @Suppress("DEPRECATION")
     private fun findWifiNetwork(context: Context): Network? {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
@@ -356,9 +364,10 @@ class MasterVarkaNativePlugin : Plugin() {
     }
 
     /**
-     * Нативный HTTP-запрос к локальному Wi-Fi контроллеру пивоварни (192.168.4.1 и др.).
-     * Принудительно привязывает сокет к Wi-Fi интерфейсу (даже при включенных мобильных данных
-     * и отсутствии интернета на точке доступа пивоварни) и полностью обходит Mixed Content / CORS WebView.
+     * Нативный HTTP-запрос к локальному Wi-Fi контроллеру пивоварни (192.168.4.1 и др.)
+     * или к облачному порталу HBPro (01.hbpro.ru).
+     * Для локальных IP принудительно привязывает сокет к Wi-Fi интерфейсу;
+     * для облачных хостов (*.hbpro.ru) использует обычное интернет-подключение.
      */
     @PluginMethod
     fun localHttpRequest(call: PluginCall) {
@@ -380,14 +389,16 @@ class MasterVarkaNativePlugin : Plugin() {
             return call.reject("Unsupported protocol: $protocol")
         }
 
-        if (!isAllowedLocalHost(parsedUrl.host)) {
-            return call.reject("Host is not a local brewery address: ${parsedUrl.host}")
+        val isLocal = isAllowedLocalHost(parsedUrl.host)
+        val isHbpro = isAllowedHbproHost(parsedUrl.host)
+        if (!isLocal && !isHbpro) {
+            return call.reject("Host is not a supported brewery address: ${parsedUrl.host}")
         }
 
         httpExecutor.execute {
             val startNanos = System.nanoTime()
             var connection: HttpURLConnection? = null
-            val wifiNetwork = findWifiNetwork(context)
+            val wifiNetwork = if (isLocal) findWifiNetwork(context) else null
             var usedWifi = false
 
             try {

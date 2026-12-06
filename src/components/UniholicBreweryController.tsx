@@ -43,11 +43,13 @@ import {
 } from '../services/breweryLiveClient';
 import { AddBreweryModal } from './AddBreweryModal';
 import { PhoneConnectionGuideModal } from './PhoneConnectionGuideModal';
+import { BreweryQrConnectModal } from './BreweryQrConnectModal';
 import { BleHydrometerWidget } from './BleHydrometerWidget';
 import {
   resolveControllerConnectionBadge,
   evaluateTelemetryPollOutcome
 } from '../utils/controllerConnectionState';
+import { buildBreweryWebConsoleUrl, parseBreweryAddress } from '../utils/breweryAddress';
 import {
   Cpu,
   Flame,
@@ -123,7 +125,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
         ...DEFAULT_UNIHOLIC_DEVICE,
         ...initial,
         model: spec?.name || 'Uniholic',
-        activeIp: initialBrewery?.ip || '192.168.4.1',
+        activeIp: initialBrewery?.webUrl || initialBrewery?.ip || '192.168.4.1',
         connectionMode: isSim ? 'simulator' : 'real',
         // В реальном режиме не рисуем ложный статус "подключено" до фактической проверки
         isConnected: isSim ? true : false,
@@ -188,6 +190,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
   // Модальные окна и диагностика Wi-Fi связи / протокола контроллера
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [qrScannerModalOpen, setQrScannerModalOpen] = useState(false);
   const [troubleshootModalOpen, setTroubleshootModalOpen] = useState(false);
   const [isTestingConnection, setIsTestingConnection] = useState(false);
   const [wifiSuccessBanner, setWifiSuccessBanner] = useState<string | null>(null);
@@ -437,9 +440,12 @@ export const UniholicBreweryController: React.FC<Props> = ({
       setWifiSuccessBanner(null);
       setWifiErrorBanner(null);
       if (showNotification) {
+        const parsedTarget = parseBreweryAddress(targetIp, targetPort);
         setCommandFeedback({
           type: 'warn',
-          text: `Wi-Fi связь с ${targetIp}:${targetPort} есть (${syncRes.pingMs ?? 20} мс), но доступ к API телеметрии этой прошивки НЕ получен. Откройте «Веб-пульт автоматики» для прямого управления или скопируйте «Диагностику API».`
+          text: parsedTarget.isHbproCloud
+            ? `Портал HBPro (${parsedTarget.displayLabel}) отвечает (${syncRes.pingMs ?? 20} мс), но устройство сейчас не отдаёт телеметрию напрямую. Откройте «Веб-пульт автоматики» ниже — пульт работает прямо внутри приложения.`
+            : `Wi-Fi связь с ${parsedTarget.displayLabel} есть (${syncRes.pingMs ?? 20} мс), но доступ к API телеметрии этой прошивки НЕ получен. Откройте «Веб-пульт автоматики» для прямого управления или скопируйте «Диагностику API».`
         });
       }
       return;
@@ -511,7 +517,62 @@ export const UniholicBreweryController: React.FC<Props> = ({
     }
 
     setReconnectAttempt(n => n + 1);
-    void handleCheckConnection(activeBrewery.ip, 'real', true);
+    void handleCheckConnection(activeBrewery.webUrl || activeBrewery.ip, 'real', true);
+  };
+
+  const parsedActiveAddress = parseBreweryAddress(
+    activeBrewery.webUrl || activeBrewery.ip,
+    activeBrewery.port || 80
+  );
+  const webConsoleUrl = buildBreweryWebConsoleUrl(
+    activeBrewery.ip,
+    activeBrewery.port || 80,
+    activeBrewery.webUrl
+  );
+
+  // Подключение по QR-коду / ссылке HBPro (например http://01.hbpro.ru/device/F4CFA2F60274/)
+  const handleConnectFromQr = (addressUrl: string, openWebConsole: boolean) => {
+    const parsed = parseBreweryAddress(addressUrl, activeBrewery.port || 80);
+    if (!parsed.valid) return;
+
+    detectedTelemetryEndpointRef.current = undefined;
+    activeControlEndpointRef.current = undefined;
+    discoveredWsPathsRef.current = [];
+    discoveredControlPathsRef.current = [];
+    pollErrorCountRef.current = 0;
+    wsInvalidFrameCountRef.current = 0;
+    setTelemetryDataError(null);
+    setCommandFeedback(null);
+    setWifiErrorBanner(null);
+    setWifiSuccessBanner(null);
+
+    const updated = persistActiveBreweryPatch({
+      connectionMode: parsed.isHbproCloud ? 'hbpro_cloud' : 'sta',
+      ip: parsed.isHbproCloud ? parsed.fullUrl : parsed.host,
+      port: parsed.port,
+      webUrl: parsed.fullUrl,
+      deviceMac: parsed.hbproMac || activeBrewery.deviceMac
+    });
+
+    setDevice(prev => ({
+      ...prev,
+      activeIp: updated.ip,
+      connectionMode: 'real',
+      isConnected: false,
+      connectionStatus: 'connecting',
+      telemetryLinkState: 'disconnected',
+      commandAccessState: 'unverified',
+      detectedEndpoint: undefined,
+      lastErrorMessage: undefined
+    }));
+
+    if (openWebConsole) {
+      setViewMode('web_console');
+      setWebConsoleKey(k => k + 1);
+    }
+
+    setReconnectAttempt(n => n + 1);
+    void handleCheckConnection(parsed.fullUrl, 'real', true);
   };
 
   const connectionBadge = resolveControllerConnectionBadge(device, {
@@ -539,10 +600,11 @@ export const UniholicBreweryController: React.FC<Props> = ({
     const nextMode: UniholicDeviceInfo['connectionMode'] =
       brewery.connectionMode === 'simulator' ? 'simulator' : 'real';
     const spec = getBreweryModelSpec(brewery.modelId);
+    const targetAddress = brewery.webUrl || brewery.ip;
     setDevice(prev => ({
       ...prev,
       model: spec.name,
-      activeIp: brewery.ip,
+      activeIp: targetAddress,
       connectionMode: nextMode,
       isConnected: nextMode === 'simulator',
       connectionStatus: nextMode === 'simulator' ? 'connected' : 'connecting',
@@ -568,7 +630,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
       pumpRestMinutes: brewery.pumpRestMinutes
     }));
 
-    handleCheckConnection(brewery.ip, nextMode, true);
+    handleCheckConnection(targetAddress, nextMode, true);
   };
 
   // Сохранение новой или отредактированной пивоварни
@@ -609,14 +671,20 @@ export const UniholicBreweryController: React.FC<Props> = ({
       return;
     }
 
-    const cleanHost = activeBrewery.ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    const port = activeBrewery.port || 80;
+    const parsedLoopAddr = parseBreweryAddress(activeBrewery.webUrl || activeBrewery.ip, activeBrewery.port || 80);
+    const cleanHost = parsedLoopAddr.valid
+      ? parsedLoopAddr.host
+      : activeBrewery.ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    const port = parsedLoopAddr.valid ? parsedLoopAddr.port : activeBrewery.port || 80;
+    const isHbproCloud = parsedLoopAddr.valid && parsedLoopAddr.isHbproCloud;
     let isCancelled = false;
     let activeWs: WebSocket | null = null;
     let activeEventSource: EventSource | null = null;
 
-    // 1. Попытка подписки на WebSocket-поток контроллера (сначала пути, найденные в HTML/JS прошивки, затем стандартные)
-    const wsCandidates = Array.from(
+    // 1. Попытка подписки на локальный WebSocket-поток контроллера (для HBPro облака используется Engine.IO polling)
+    const wsCandidates = isHbproCloud
+      ? []
+      : Array.from(
       new Set([
         ...discoveredWsPathsRef.current,
         `ws://${cleanHost}:${port}/ws`,
@@ -683,7 +751,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
     tryConnectWebSocket(0);
 
     // 2. Попытка SSE (EventSource) если прошивка использует /events или /sse (ESPAsyncWebServer / BrewManiacEx)
-    if (!detectedTelemetryEndpointRef.current && typeof EventSource !== 'undefined') {
+    if (!isHbproCloud && !detectedTelemetryEndpointRef.current && typeof EventSource !== 'undefined') {
       try {
         const sseUrl = `http://${cleanHost}:${port}/events`;
         const es = new EventSource(sseUrl);
@@ -719,9 +787,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
     const pollInterval = setInterval(async () => {
       if (isCancelled || !detectedTelemetryEndpointRef.current) return;
       const syncRes = await discoverAndReadBreweryTelemetry(
-        cleanHost,
+        isHbproCloud ? parsedLoopAddr.fullUrl : cleanHost,
         port,
-        detectedTelemetryEndpointRef.current,
+        isHbproCloud ? undefined : detectedTelemetryEndpointRef.current,
         2200
       );
       if (isCancelled) return;
@@ -1352,16 +1420,44 @@ export const UniholicBreweryController: React.FC<Props> = ({
                   </button>
                 )}
 
-                <span className="text-stone-500 dark:text-stone-400 flex items-center gap-1.5">
-                  <span>IP: <b className="font-mono">{activeBrewery.ip}:{activeBrewery.port}</b></span>
+                <span className="text-stone-500 dark:text-stone-400 flex items-center gap-1.5 flex-wrap">
+                  <span>
+                    {parsedActiveAddress.isHbproCloud ? 'Адрес HBPro:' : 'IP:'}{' '}
+                    <b className="font-mono break-all">
+                      {parsedActiveAddress.valid ? parsedActiveAddress.displayLabel : `${activeBrewery.ip}:${activeBrewery.port}`}
+                    </b>
+                  </span>
                   <span>•</span>
-                  <span>Режим: <b>{device.connectionMode === 'simulator' ? 'Симулятор (демо)' : activeBrewery.connectionMode === 'sta' ? 'Домашняя сеть (STA)' : 'Точка доступа (AP)'}</b></span>
+                  <span>
+                    Режим:{' '}
+                    <b>
+                      {device.connectionMode === 'simulator'
+                        ? 'Симулятор (демо)'
+                        : activeBrewery.connectionMode === 'hbpro_cloud' || parsedActiveAddress.isHbproCloud
+                        ? 'Облако HBPro (QR)'
+                        : activeBrewery.connectionMode === 'sta'
+                        ? 'Домашняя сеть (STA)'
+                        : 'Точка доступа (AP)'}
+                    </b>
+                  </span>
                 </span>
               </div>
             </div>
           </div>
 
           <div className="grid grid-cols-2 sm:flex sm:items-center sm:flex-wrap gap-2 w-full lg:w-auto min-w-0">
+            {/* Подключение по QR-коду / HBPro (01.hbpro.ru/device/...) */}
+            <button
+              type="button"
+              data-testid="open-qr-connect-btn"
+              onClick={() => setQrScannerModalOpen(true)}
+              className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-sm transition-all cursor-pointer active:scale-95 truncate"
+              title="Отсканировать QR-код с автоматики или вставить ссылку HBPro (01.hbpro.ru)"
+            >
+              <QrCode className="w-4 h-4 shrink-0" />
+              <span className="truncate">QR / HBPro</span>
+            </button>
+
             {/* Кнопка добавления новой пивоварни */}
             <button
               type="button"
@@ -1390,7 +1486,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
             {/* Проверка связи */}
             <button
               type="button"
-              onClick={() => handleCheckConnection(activeBrewery.ip, device.connectionMode, true)}
+              onClick={() => handleCheckConnection(activeBrewery.webUrl || activeBrewery.ip, device.connectionMode, true)}
               disabled={isTestingConnection}
               className="px-3 py-2 rounded-xl bg-blue-50 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 truncate"
               title="Замерить отклик контроллера прямо сейчас"
@@ -1535,7 +1631,9 @@ export const UniholicBreweryController: React.FC<Props> = ({
                   }`}
                 >
                   <Globe className="w-3.5 h-3.5" />
-                  <span>Веб-пульт автоматики ({activeBrewery.ip})</span>
+                  <span>
+                    Веб-пульт автоматики ({parsedActiveAddress.valid ? parsedActiveAddress.displayLabel : activeBrewery.ip})
+                  </span>
                 </button>
               </div>
 
@@ -1756,17 +1854,28 @@ export const UniholicBreweryController: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Встроенный родной веб-пульт автоматики (http://192.168.4.1) */}
+      {/* Встроенный родной веб-пульт автоматики (поддерживает и локальный IP, и полный QR-URL HBPro 01.hbpro.ru/device/...) */}
       {viewMode === 'web_console' && device.connectionMode === 'real' && (
-        <div className="bg-white dark:bg-stone-900 rounded-2xl sm:rounded-3xl border border-stone-200 dark:border-stone-800 shadow-lg overflow-hidden">
+        <div
+          data-testid="brewery-web-console"
+          className="bg-white dark:bg-stone-900 rounded-2xl sm:rounded-3xl border border-stone-200 dark:border-stone-800 shadow-lg overflow-hidden"
+        >
           <div className="px-4 py-3 bg-stone-50 dark:bg-stone-950 border-b border-stone-200 dark:border-stone-800 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <Globe className="w-4 h-4 text-emerald-500 shrink-0" />
               <span className="text-xs font-black text-stone-900 dark:text-white truncate">
-                Родной веб-интерфейс: http://{activeBrewery.ip}:{activeBrewery.port || 80}/
+                {parsedActiveAddress.isHbproCloud ? 'Веб-пульт HBPro:' : 'Родной веб-интерфейс:'} {webConsoleUrl}
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setQrScannerModalOpen(true)}
+                className="px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 hover:bg-emerald-200 dark:hover:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <QrCode className="w-3.5 h-3.5" />
+                <span>Изменить QR / URL</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setWebConsoleKey(k => k + 1)}
@@ -1776,7 +1885,7 @@ export const UniholicBreweryController: React.FC<Props> = ({
                 <span>Обновить</span>
               </button>
               <a
-                href={`http://${activeBrewery.ip}:${activeBrewery.port || 80}/`}
+                href={webConsoleUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1"
@@ -1787,8 +1896,8 @@ export const UniholicBreweryController: React.FC<Props> = ({
             </div>
           </div>
           <iframe
-            key={webConsoleKey}
-            src={`http://${activeBrewery.ip}:${activeBrewery.port || 80}/`}
+            key={`${webConsoleUrl}-${webConsoleKey}`}
+            src={webConsoleUrl}
             title={`Веб-пульт ${activeBrewery.name}`}
             className="w-full h-[65vh] min-h-[420px] bg-white"
           />
@@ -1857,6 +1966,15 @@ export const UniholicBreweryController: React.FC<Props> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-rose-200 dark:border-rose-800/80">
+            <button
+              type="button"
+              onClick={() => setQrScannerModalOpen(true)}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center gap-1.5 shadow-sm transition-transform active:scale-95 cursor-pointer"
+            >
+              <QrCode className="w-4 h-4" />
+              <span>Подключить по QR / HBPro (01.hbpro.ru)</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setTroubleshootModalOpen(true)}
@@ -3106,6 +3224,14 @@ export const UniholicBreweryController: React.FC<Props> = ({
         isOpen={phoneGuideModalOpen}
         onClose={() => setPhoneGuideModalOpen(false)}
         brewery={activeBrewery}
+      />
+
+      {/* Модальное окно подключения по QR-коду / ссылке HBPro (01.hbpro.ru/device/...) */}
+      <BreweryQrConnectModal
+        isOpen={qrScannerModalOpen}
+        onClose={() => setQrScannerModalOpen(false)}
+        initialAddress={activeBrewery.webUrl || activeBrewery.ip}
+        onConnectAddress={handleConnectFromQr}
       />
     </div>
   );

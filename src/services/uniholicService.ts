@@ -17,6 +17,8 @@ import {
   UniholicConnectionStatus
 } from '../types/uniholic';
 import { isAndroidNative, nativeLocalHttpRequest } from './nativeBridge';
+import { parseBreweryAddress } from '../utils/breweryAddress';
+import { probeAndSyncHbproDevice } from './hbproClient';
 
 export const DEFAULT_UNIHOLIC_DEVICE: UniholicDeviceInfo = {
   model: 'Uniholic',
@@ -238,8 +240,24 @@ export async function probeUniholicConnection(
     };
   }
 
+  // Облако HBPro (01.hbpro.ru/device/...) — не обрезаем путь и опрашиваем HBPro напрямую/через прокси
+  const parsedAddr = parseBreweryAddress(ip, 80);
+  if (parsedAddr.valid && parsedAddr.isHbproCloud) {
+    const hbproRes = await probeAndSyncHbproDevice(parsedAddr.fullUrl, timeoutMs);
+    return {
+      success: hbproRes.reachable,
+      pingMs: hbproRes.pingMs,
+      statusCode: hbproRes.reachable ? 200 : undefined,
+      failureReason: hbproRes.reachable ? undefined : 'unreachable',
+      error: hbproRes.reachable ? undefined : hbproRes.error || 'Не удалось связаться с 01.hbpro.ru',
+      timestamp
+    };
+  }
+
   // Физический режим проверки блока по Wi-Fi
-  const cleanIp = ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const cleanIp = parsedAddr.valid
+    ? parsedAddr.host
+    : ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   if (!cleanIp || cleanIp === '0.0.0.0') {
     return {
       success: false,

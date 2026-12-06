@@ -18,7 +18,8 @@ import {
   Server,
   Smartphone,
   Trash2,
-  ExternalLink
+  ExternalLink,
+  Globe
 } from 'lucide-react';
 import { BreweryModelId, BreweryConnectionMode, UserBrewery } from '../types/breweryDevice';
 import {
@@ -27,6 +28,7 @@ import {
   probeBreweryConnection
 } from '../services/breweryModels';
 import { discoverAndReadBreweryTelemetry } from '../services/breweryLiveClient';
+import { parseBreweryAddress } from '../utils/breweryAddress';
 
 interface Props {
   isOpen: boolean;
@@ -75,7 +77,7 @@ export const AddBreweryModal: React.FC<Props> = ({
       setSelectedModelId(editingBrewery.modelId);
       setName(editingBrewery.name);
       setConnectionMode(editingBrewery.connectionMode);
-      setIp(editingBrewery.ip);
+      setIp(editingBrewery.webUrl || editingBrewery.ip);
       setPort(editingBrewery.port);
       setSsid(editingBrewery.ssid || getBreweryModelSpec(editingBrewery.modelId).defaultSsid);
       setHeaterPowerWatt(editingBrewery.heaterPowerWatt);
@@ -202,13 +204,23 @@ export const AddBreweryModal: React.FC<Props> = ({
     e.preventDefault();
     if (!name.trim()) return;
 
+    const parsedAddr = parseBreweryAddress(ip, Number(port) || 80);
+    const resolvedMode: BreweryConnectionMode =
+      connectionMode === 'simulator'
+        ? 'simulator'
+        : parsedAddr.valid && parsedAddr.isHbproCloud
+        ? 'hbpro_cloud'
+        : connectionMode;
+
     const savedBrewery: UserBrewery = {
       id: editingBrewery?.id || `brewery_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       name: name.trim(),
       modelId: selectedModelId,
-      connectionMode,
-      ip: ip.trim(),
-      port: Number(port) || 80,
+      connectionMode: resolvedMode,
+      ip: parsedAddr.valid && parsedAddr.isHbproCloud ? parsedAddr.fullUrl : ip.trim(),
+      port: parsedAddr.valid ? parsedAddr.port : Number(port) || 80,
+      webUrl: parsedAddr.valid ? parsedAddr.fullUrl : editingBrewery?.webUrl,
+      deviceMac: parsedAddr.hbproMac || editingBrewery?.deviceMac,
       ssid: ssid.trim(),
       heaterPowerWatt: Number(heaterPowerWatt) || 3000,
       boilPowerPercent: Number(boilPowerPercent) || 85,
@@ -341,7 +353,7 @@ export const AddBreweryModal: React.FC<Props> = ({
             <label className="text-xs font-bold text-stone-700 dark:text-stone-300">
               Режим подключения со смартфона:
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
               {[
                 {
                   id: 'ap',
@@ -352,12 +364,18 @@ export const AddBreweryModal: React.FC<Props> = ({
                 {
                   id: 'sta',
                   label: 'Домашняя сеть (STA)',
-                  desc: 'Через домашний Wi-Fi роутер',
+                  desc: 'Локальный IP через домашний роутер',
                   icon: Server
                 },
                 {
+                  id: 'hbpro_cloud',
+                  label: 'QR / Облако HBPro',
+                  desc: 'Ссылка с QR (01.hbpro.ru/device/...)',
+                  icon: Globe
+                },
+                {
                   id: 'simulator',
-                  label: 'Интерактивный симулятор',
+                  label: 'Симулятор (демо)',
                   desc: 'Безопасный тест без физ. котла',
                   icon: Radio
                 }
@@ -371,6 +389,11 @@ export const AddBreweryModal: React.FC<Props> = ({
                     if (m === 'ap') {
                       setIp(selectedSpec.defaultIp);
                       setPort(selectedSpec.defaultPort);
+                    } else if (m === 'hbpro_cloud') {
+                      if (!ip.includes('hbpro.ru')) {
+                        setIp('http://01.hbpro.ru/device/');
+                      }
+                      setPort(80);
                     }
                   }}
                   className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
@@ -380,7 +403,7 @@ export const AddBreweryModal: React.FC<Props> = ({
                   }`}
                 >
                   <div className="flex items-center gap-2 font-bold text-xs">
-                    <mode.icon className="w-3.5 h-3.5 text-amber-500" />
+                    <mode.icon className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                     <span>{mode.label}</span>
                   </div>
                   <div className="text-[11px] text-stone-500 mt-1 leading-snug">
@@ -391,18 +414,26 @@ export const AddBreweryModal: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* 4. Сетевые настройки (IP, Порт, SSID) */}
+          {/* 4. Сетевые настройки (IP / URL QR, Порт, SSID) */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="space-y-1">
               <label className="text-[11px] font-bold text-stone-600 dark:text-stone-400">
-                IP-адрес / Хост:
+                IP-адрес, Хост или QR-ссылка HBPro:
               </label>
               <input
                 type="text"
                 required
                 value={ip}
-                onChange={(e) => setIp(e.target.value)}
-                placeholder="192.168.4.1"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setIp(val);
+                  const parsed = parseBreweryAddress(val, port);
+                  if (parsed.valid && parsed.isHbproCloud && connectionMode !== 'hbpro_cloud') {
+                    setConnectionMode('hbpro_cloud');
+                    setPort(80);
+                  }
+                }}
+                placeholder="192.168.4.1 или http://01.hbpro.ru/device/..."
                 className="w-full bg-stone-50 dark:bg-stone-800 border border-stone-300 dark:border-stone-700 rounded-xl px-3 py-1.5 text-xs font-mono font-bold text-stone-900 dark:text-white"
               />
             </div>

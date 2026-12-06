@@ -5,6 +5,8 @@
 
 import { UniholicBrewStatus, UniholicHopTimer, UniholicPauseItem } from '../types/uniholic';
 import { isAndroidNative, nativeLocalHttpRequest } from './nativeBridge';
+import { parseBreweryAddress } from '../utils/breweryAddress';
+import { probeAndSyncHbproDevice } from './hbproClient';
 
 export interface ParsedControllerTelemetry {
   currentTempC?: number;
@@ -621,8 +623,51 @@ export async function discoverAndReadBreweryTelemetry(
   modelStatusPath?: string
 ): Promise<BreweryLiveSyncResult> {
   const timestamp = new Date().toISOString();
-  const cleanHost = ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-  const baseUrl = `http://${cleanHost}:${port}`;
+  const parsedAddr = parseBreweryAddress(ip, port);
+
+  // Специализированная ветка для облачного портала Uniholic / HBPro (например http://01.hbpro.ru/device/F4CFA2F60274/)
+  if (parsedAddr.valid && parsedAddr.isHbproCloud) {
+    const hbproRes = await probeAndSyncHbproDevice(parsedAddr.fullUrl, Math.max(timeoutMs, 3500));
+    const hasTelemetry = Boolean(hbproRes.telemetry);
+    return {
+      httpReachable: hbproRes.reachable,
+      telemetryOk: hbproRes.reachable && hbproRes.deviceOnline && hasTelemetry,
+      pingMs: hbproRes.pingMs,
+      protocol: hasTelemetry ? 'json_http' : hbproRes.reachable ? 'html_only' : 'none',
+      detectedEndpoint: hbproRes.mac ? `hbpro:${hbproRes.mac}` : 'hbpro:portal',
+      telemetry: hbproRes.telemetry,
+      failureReason: hbproRes.reachable ? undefined : 'unreachable',
+      error: hbproRes.error || (hbproRes.reachable && !hasTelemetry
+        ? 'Портал HBPro (01.hbpro.ru) на связи! Откройте вкладку «Веб-пульт автоматики» для полного управления блоком как в браузере.'
+        : undefined),
+      diagnostics: {
+        baseUrl: parsedAddr.fullUrl,
+        testedEndpoints: [
+          {
+            path: parsedAddr.basePath,
+            statusCode: hbproRes.reachable ? 200 : undefined,
+            ok: hbproRes.reachable,
+            parsedTelemetry: hasTelemetry,
+            snippet: hbproRes.mac
+              ? `HBPro ${hbproRes.host} | MAC=${hbproRes.mac} | online=${hbproRes.deviceOnline}${hbproRes.viaProxy ? ' (proxy)' : ''}`
+              : `HBPro ${hbproRes.host} | reachable=${hbproRes.reachable}`,
+            error: hbproRes.error
+          }
+        ],
+        discoveredPaths: ['/socket.io/?EIO=3&transport=polling'],
+        discoveredWsPaths: [`ws://${parsedAddr.host}/socket.io/?EIO=3&transport=websocket`],
+        discoveredControlPaths: [],
+        scannedScripts: ['/js/dvc.min.js'],
+        timestamp
+      }
+    };
+  }
+
+  const cleanHost = parsedAddr.valid
+    ? parsedAddr.host
+    : ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const resolvedPort = parsedAddr.valid ? parsedAddr.port : port;
+  const baseUrl = `http://${cleanHost}:${resolvedPort}`;
 
   const testedEndpoints: TestedEndpointDiagnostic[] = [];
   let discoveredPaths: string[] = [];

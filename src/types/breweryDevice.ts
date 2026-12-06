@@ -13,7 +13,7 @@ export type BreweryModelId =
   | 'craftbeerpi'
   | 'custom_esp';
 
-export type BreweryConnectionMode = 'ap' | 'sta' | 'simulator';
+export type BreweryConnectionMode = 'ap' | 'sta' | 'hbpro_cloud' | 'simulator';
 
 export interface BreweryModelSpec {
   id: BreweryModelId;
@@ -57,6 +57,8 @@ export interface UserBrewery {
   connectionMode: BreweryConnectionMode;
   ip: string;
   port: number;
+  webUrl?: string;
+  deviceMac?: string;
   ssid?: string;
   password?: string;
   heaterPowerWatt: number;

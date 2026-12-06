@@ -7,6 +7,8 @@ import { Capacitor } from '@capacitor/core';
 import { BreweryModelId, BreweryModelSpec, UserBrewery } from '../types/breweryDevice';
 import { UniholicProbeResult } from '../types/uniholic';
 import { isAndroidNative, nativeLocalHttpRequest } from './nativeBridge';
+import { parseBreweryAddress } from '../utils/breweryAddress';
+import { probeAndSyncHbproDevice } from './hbproClient';
 
 /**
  * Каталог пивоварен с Wi-Fi модулями на рынке РФ:
@@ -547,8 +549,24 @@ export async function probeBreweryConnection(
     };
   }
 
+  // Облако HBPro (01.hbpro.ru/device/...) — проверяем через HBPro Engine.IO v3 / прокси
+  const parsedAddr = parseBreweryAddress(brewery.webUrl || brewery.ip, brewery.port);
+  if (brewery.connectionMode === 'hbpro_cloud' || (parsedAddr.valid && parsedAddr.isHbproCloud)) {
+    const hbproRes = await probeAndSyncHbproDevice(parsedAddr.fullUrl || brewery.ip, timeoutMs);
+    return {
+      success: hbproRes.reachable,
+      pingMs: hbproRes.pingMs,
+      statusCode: hbproRes.reachable ? 200 : undefined,
+      failureReason: hbproRes.reachable ? undefined : 'unreachable',
+      error: hbproRes.reachable ? undefined : hbproRes.error || 'Не удалось связаться с сервером 01.hbpro.ru',
+      timestamp
+    };
+  }
+
   // Физический режим проверки реального Wi-Fi соединения
-  const cleanHost = brewery.ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+  const cleanHost = parsedAddr.valid
+    ? parsedAddr.host
+    : brewery.ip.trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   if (!cleanHost || cleanHost === '0.0.0.0') {
     return {
       success: false,
@@ -559,7 +577,7 @@ export async function probeBreweryConnection(
   }
 
   const spec = getBreweryModelSpec(brewery.modelId);
-  const port = brewery.port || spec.defaultPort || 80;
+  const port = parsedAddr.valid ? parsedAddr.port : brewery.port || spec.defaultPort || 80;
   const statusPath = spec.endpoints.status || '/';
   const targetUrl = `http://${cleanHost}:${port}${statusPath}`;
   const rootUrl = `http://${cleanHost}:${port}/`;
