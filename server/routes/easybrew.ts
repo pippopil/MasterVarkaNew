@@ -70,7 +70,13 @@ easyBrewRouter.post('/status', async (req, res) => {
   }
 
   const parsedPort = Number(port);
-  const safePort = Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 6668;
+  if (parsedPort !== 6668) {
+    return res.status(400).json({
+      success: false,
+      error: 'Для прямого локального подключения Easy Brew (Tuya) разрешён только порт 6668.'
+    });
+  }
+  const safePort = 6668;
   const start = Date.now();
 
   const result = await queryTuyaDevice({
@@ -132,7 +138,13 @@ easyBrewRouter.post('/control', async (req, res) => {
   }
 
   const parsedPort = Number(port);
-  const safePort = Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 6668;
+  if (parsedPort !== 6668) {
+    return res.status(400).json({
+      success: false,
+      error: 'Для прямого локального подключения Easy Brew (Tuya) разрешён только порт 6668.'
+    });
+  }
+  const safePort = 6668;
 
   const result = await setTuyaDeviceDps(
     {

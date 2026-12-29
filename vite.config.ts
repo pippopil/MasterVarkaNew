@@ -20,6 +20,16 @@ export default defineConfig(async ({ command }) => {
   ];
 
   if (command === 'build') {
+    plugins.push({
+      name: 'exclude-aistudio-attachments',
+      apply: 'build',
+      writeBundle() {
+        const aistudioOut = path.resolve('./dist/assets/aistudio');
+        if (fs.existsSync(aistudioOut)) {
+          fs.rmSync(aistudioOut, { recursive: true, force: true });
+        }
+      },
+    });
     const { VitePWA } = await import('vite-plugin-pwa');
     plugins.push(
       VitePWA({
@@ -59,6 +69,7 @@ export default defineConfig(async ({ command }) => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/aistudio/**', 'assets/aistudio/**'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         },
         devOptions: {

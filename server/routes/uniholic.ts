@@ -36,13 +36,32 @@ function isValidLocalDeviceIp(ipStr: string): boolean {
     clean.includes('0.0.0.0') ||
     clean.includes('::') ||
     clean.includes('@') ||
+    clean.includes('/') ||
+    clean.includes('\\') ||
     clean.startsWith('http:') ||
     clean.startsWith('https:')
   ) {
     return false;
   }
-  const ipPattern = /^(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|[a-zA-Z0-9.-]+\.local)(?::\d{1,5})?$/;
-  return ipPattern.test(clean);
+  const match = clean.match(/^([a-z0-9.-]+)(?::(\d{1,5}))?$/);
+  if (!match) return false;
+  const hostPart = match[1];
+  const portPart = match[2];
+  if (portPart !== undefined) {
+    const port = Number(portPart);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+  }
+  if (hostPart.endsWith('.local') && /^[a-z0-9][a-z0-9.-]*\.local$/.test(hostPart)) {
+    return true;
+  }
+  const octets = hostPart.split('.');
+  if (octets.length !== 4 || octets.some((o) => !/^\d{1,3}$/.test(o))) return false;
+  const [a, b, c, d] = octets.map(Number);
+  if ([a, b, c, d].some((n) => n < 0 || n > 255)) return false;
+  if (a === 192 && b === 168) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
 }
 
 const HBPRO_ALLOWED_HOST_RE = /^(?:[a-z0-9-]+\.)?hbpro\.ru$/i;
@@ -669,6 +688,12 @@ uniholicRouter.post('/send-recipe', async (req, res) => {
   if (!recipe) {
     return res.status(400).json({ success: false, error: 'Recipe payload required' });
   }
+  if (!isValidLocalDeviceIp(targetIp)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Недопустимый адрес контроллера (разрешены только локальные IP-адреса пивоварен 192.168.x.x / 10.x.x.x / 172.16-31.x.x или *.local)'
+    });
+  }
 
   activeBrewSession = {
     recipeName: recipe.name,
@@ -721,6 +746,19 @@ uniholicRouter.post('/send-recipe', async (req, res) => {
  */
 uniholicRouter.post('/command', async (req, res) => {
   const { targetIp = '192.168.4.1', action } = req.body;
+
+  if (!isValidLocalDeviceIp(targetIp)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Недопустимый адрес контроллера (разрешены только локальные IP-адреса пивоварен 192.168.x.x / 10.x.x.x / 172.16-31.x.x или *.local)'
+    });
+  }
+  if (typeof action !== 'string' || !/^[a-z0-9_-]{1,32}$/i.test(action)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Некорректная команда управления контроллером'
+    });
+  }
 
   if (activeBrewSession) {
     if (action === 'start') {

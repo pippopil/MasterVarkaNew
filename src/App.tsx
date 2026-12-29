@@ -10,16 +10,8 @@ import {
   Navbar
 } from './components/Navbar';
 import { PrintableBrewSheet } from './components/PrintableBrewSheet';
-import { PrintableBrewSheetModal } from './components/PrintableBrewSheetModal';
-import { CompletedBrewPdfReportModal } from './components/CompletedBrewPdfReportModal';
-import { CloudSyncModal } from './components/CloudSyncModal';
-import { NewRecipeModal } from './components/NewRecipeModal';
-import { BrewingHistoryModal } from './components/BrewingHistoryModal';
-import { AppUpdateModal } from './components/AppUpdateModal';
-import { BetaTestingEulaModal } from './components/BetaTestingEulaModal';
-import { BetaFeedbackModal } from './components/BetaFeedbackModal';
-import { OnboardingTour, ONBOARDING_STORAGE_KEY } from './components/OnboardingTour';
 import { fetchLatestReleaseInfo, AppReleaseInfo } from './services/appUpdateService';
+const ONBOARDING_STORAGE_KEY = 'mastervarka_onboarding_completed';
 import { Sparkles, Download, X, Bell, BellRing, Smartphone, AlertTriangle } from 'lucide-react';
 import {
   isFirstLaunchPermissionPromptNeeded,
@@ -84,6 +76,33 @@ const CommunityFeed = lazy(() =>
 );
 const UniholicBreweryController = lazy(() =>
   import('./components/UniholicBreweryController').then(m => ({ default: m.UniholicBreweryController }))
+);
+const PrintableBrewSheetModal = lazy(() =>
+  import('./components/PrintableBrewSheetModal').then(m => ({ default: m.PrintableBrewSheetModal }))
+);
+const CompletedBrewPdfReportModal = lazy(() =>
+  import('./components/CompletedBrewPdfReportModal').then(m => ({ default: m.CompletedBrewPdfReportModal }))
+);
+const CloudSyncModal = lazy(() =>
+  import('./components/CloudSyncModal').then(m => ({ default: m.CloudSyncModal }))
+);
+const NewRecipeModal = lazy(() =>
+  import('./components/NewRecipeModal').then(m => ({ default: m.NewRecipeModal }))
+);
+const BrewingHistoryModal = lazy(() =>
+  import('./components/BrewingHistoryModal').then(m => ({ default: m.BrewingHistoryModal }))
+);
+const AppUpdateModal = lazy(() =>
+  import('./components/AppUpdateModal').then(m => ({ default: m.AppUpdateModal }))
+);
+const BetaTestingEulaModal = lazy(() =>
+  import('./components/BetaTestingEulaModal').then(m => ({ default: m.BetaTestingEulaModal }))
+);
+const BetaFeedbackModal = lazy(() =>
+  import('./components/BetaFeedbackModal').then(m => ({ default: m.BetaFeedbackModal }))
+);
+const OnboardingTour = lazy(() =>
+  import('./components/OnboardingTour').then(m => ({ default: m.OnboardingTour }))
 );
 
 // Скелетон быстрой первичной загрузки вкладки
@@ -1288,89 +1307,107 @@ export default function App() {
       {/* Выделенный лист для печати варочного листа в PDF через браузер */}
       <PrintableBrewSheet recipe={currentRecipe} />
 
-      {/* Модальное окно синхронизации, BeerXML и бэкапов */}
-      <CloudSyncModal
-        isOpen={cloudModalOpen}
-        onClose={() => setCloudModalOpen(false)}
-        currentRecipe={currentRecipe}
-        onImportRecipe={(imported) => {
-          setRecipes([imported, ...recipes]);
-          setCurrentRecipe(imported);
-          handleTabChange('calculator');
-        }}
-        fullDataPayload={fullDataPayload}
-        onRestoreFullData={handleRestoreFullData}
-        syncCode={syncCode}
-        setSyncCode={setSyncCode}
-      />
+      <Suspense fallback={null}>
+        {/* Модальное окно синхронизации, BeerXML и бэкапов */}
+        {cloudModalOpen && (
+          <CloudSyncModal
+            isOpen={cloudModalOpen}
+            onClose={() => setCloudModalOpen(false)}
+            currentRecipe={currentRecipe}
+            onImportRecipe={(imported) => {
+              setRecipes([imported, ...recipes]);
+              setCurrentRecipe(imported);
+              handleTabChange('calculator');
+            }}
+            fullDataPayload={fullDataPayload}
+            onRestoreFullData={handleRestoreFullData}
+            syncCode={syncCode}
+            setSyncCode={setSyncCode}
+          />
+        )}
 
-      {/* Модальное окно создания рецепта (чистый шаблон с нуля или стиль BJCP) */}
-      <NewRecipeModal
-        isOpen={newRecipeModalOpen}
-        onClose={() => setNewRecipeModalOpen(false)}
-        onCreateRecipe={(newRecipe) => {
-          setRecipes([newRecipe, ...recipes]);
-          setCurrentRecipe(newRecipe);
-          handleTabChange('calculator');
-        }}
-        defaultBatchSizeL={globalBatchSizeL}
-      />
+        {/* Модальное окно создания рецепта (чистый шаблон с нуля или стиль BJCP) */}
+        {newRecipeModalOpen && (
+          <NewRecipeModal
+            isOpen={newRecipeModalOpen}
+            onClose={() => setNewRecipeModalOpen(false)}
+            onCreateRecipe={(newRecipe) => {
+              setRecipes([newRecipe, ...recipes]);
+              setCurrentRecipe(newRecipe);
+              handleTabChange('calculator');
+            }}
+            defaultBatchSizeL={globalBatchSizeL}
+          />
+        )}
 
-      {/* Модальное окно истории пивоварения и первоисточников */}
-      <BrewingHistoryModal
-        isOpen={historyModalOpen}
-        onClose={() => setHistoryModalOpen(false)}
-        initialMomentId={historyInitialMomentId}
-      />
+        {/* Модальное окно истории пивоварения и первоисточников */}
+        {historyModalOpen && (
+          <BrewingHistoryModal
+            isOpen={historyModalOpen}
+            onClose={() => setHistoryModalOpen(false)}
+            initialMomentId={historyInitialMomentId}
+          />
+        )}
 
-      {/* Модальное окно обновления приложения (отключено на время тестирования) */}
-      {ENABLE_IN_APP_UPDATES && (
-        <AppUpdateModal
-          isOpen={appUpdateModalOpen}
-          onClose={() => setAppUpdateModalOpen(false)}
-          initialReleaseInfo={latestReleaseInfo}
-        />
-      )}
+        {/* Модальное окно обновления приложения (отключено на время тестирования) */}
+        {ENABLE_IN_APP_UPDATES && appUpdateModalOpen && (
+          <AppUpdateModal
+            isOpen={appUpdateModalOpen}
+            onClose={() => setAppUpdateModalOpen(false)}
+            initialReleaseInfo={latestReleaseInfo}
+          />
+        )}
 
-      {/* Интерактивное окно предпросмотра и экспорта варочного листа в PDF / HTML */}
-      <PrintableBrewSheetModal
-        recipe={recipeToPrint || currentRecipe}
-        isOpen={printModalOpen}
-        onClose={() => setPrintModalOpen(false)}
-      />
+        {/* Интерактивное окно предпросмотра и экспорта варочного листа в PDF / HTML */}
+        {printModalOpen && (
+          <PrintableBrewSheetModal
+            recipe={recipeToPrint || currentRecipe}
+            isOpen={printModalOpen}
+            onClose={() => setPrintModalOpen(false)}
+          />
+        )}
 
-      {/* Интерактивное окно формирования и скачивания PDF-отчета завершенной варки */}
-      <CompletedBrewPdfReportModal
-        isOpen={pdfReportModalOpen}
-        onClose={() => setPdfReportModalOpen(false)}
-        initialLog={pdfReportLog}
-        initialBatch={pdfReportBatch}
-        allLogs={logs}
-        allBatches={batches}
-        allRecipes={recipes}
-      />
+        {/* Интерактивное окно формирования и скачивания PDF-отчета завершенной варки */}
+        {pdfReportModalOpen && (
+          <CompletedBrewPdfReportModal
+            isOpen={pdfReportModalOpen}
+            onClose={() => setPdfReportModalOpen(false)}
+            initialLog={pdfReportLog}
+            initialBatch={pdfReportBatch}
+            allLogs={logs}
+            allBatches={batches}
+            allRecipes={recipes}
+          />
+        )}
 
-      {/* Модальное окно EULA / Защита авторских прав и условия тестирования */}
-      <BetaTestingEulaModal
-        isOpen={betaEulaModalOpen}
-        onClose={() => setBetaEulaModalOpen(false)}
-        isFirstLaunchPrompt={!localStorage.getItem('mastervarka_beta_eula_accepted')}
-      />
+        {/* Модальное окно EULA / Защита авторских прав и условия тестирования */}
+        {betaEulaModalOpen && (
+          <BetaTestingEulaModal
+            isOpen={betaEulaModalOpen}
+            onClose={() => setBetaEulaModalOpen(false)}
+            isFirstLaunchPrompt={!localStorage.getItem('mastervarka_beta_eula_accepted')}
+          />
+        )}
 
-      {/* Модальное окно отправки багрепорта и обратной связи бета-тестирования */}
-      <BetaFeedbackModal
-        isOpen={betaFeedbackModalOpen}
-        onClose={() => setBetaFeedbackModalOpen(false)}
-      />
+        {/* Модальное окно отправки багрепорта и обратной связи бета-тестирования */}
+        {betaFeedbackModalOpen && (
+          <BetaFeedbackModal
+            isOpen={betaFeedbackModalOpen}
+            onClose={() => setBetaFeedbackModalOpen(false)}
+          />
+        )}
 
-      {/* Интерактивный стартовый тур (показывается после EULA и запроса системных разрешений) */}
-      <OnboardingTour
-        isOpen={onboardingOpen && !betaEulaModalOpen && !firstLaunchPermissionModalOpen}
-        onClose={() => setOnboardingOpen(false)}
-        onNavigateTab={handleTabChange}
-        globalBatchSizeL={globalBatchSizeL}
-        onSetGlobalBatchSizeL={handleSetGlobalBatchSizeL}
-      />
+        {/* Интерактивный стартовый тур (показывается после EULA и запроса системных разрешений) */}
+        {onboardingOpen && !betaEulaModalOpen && !firstLaunchPermissionModalOpen && (
+          <OnboardingTour
+            isOpen={onboardingOpen && !betaEulaModalOpen && !firstLaunchPermissionModalOpen}
+            onClose={() => setOnboardingOpen(false)}
+            onNavigateTab={handleTabChange}
+            globalBatchSizeL={globalBatchSizeL}
+            onSetGlobalBatchSizeL={handleSetGlobalBatchSizeL}
+          />
+        )}
+      </Suspense>
 
       {/* Модальное окно первого запуска: запрос системных разрешений на уведомления и доступ к системному времени */}
       {firstLaunchPermissionModalOpen && (

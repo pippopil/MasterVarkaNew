@@ -1,0 +1,15 @@
+node_modules
+dist
+android
+.git
+.github
+.aistudio
+public/assets/aistudio
+coverage
+tests
+*.log
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks

@@ -1,0 +1,18 @@
+services:
+  mastervarka:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mastervarka
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    # Для автопоиска Easy Brew Connect (Tuya UDP 6666/6667) в домашней сети на Linux
+    # раскомментируйте строку ниже и уберите секцию ports:
+    # network_mode: host

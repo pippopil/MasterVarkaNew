@@ -10,3 +10,9 @@ coverage/
 *.jks
 .aistudio/
 
+# Gradle & Capacitor build outputs (generated in CI / cap sync)
+android/.gradle/
+android/app/src/main/assets/public/
+
+# Local AI Studio chat attachments (never shipped to prod or APK)
+public/assets/aistudio/

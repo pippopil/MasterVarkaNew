@@ -153,8 +153,14 @@ hbproWebProxyRouter.all('/:host/*', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Некорректный URL' });
   }
 
-  if (upstreamUrl.protocol !== 'http:' || upstreamUrl.hostname !== host) {
-    return res.status(400).json({ error: 'Недопустимый целевой хост' });
+  if (
+    upstreamUrl.protocol !== 'http:' ||
+    upstreamUrl.hostname !== host ||
+    (upstreamUrl.port !== '' && upstreamUrl.port !== '80') ||
+    upstreamUrl.username !== '' ||
+    upstreamUrl.password !== ''
+  ) {
+    return res.status(400).json({ error: 'Недопустимый целевой хост или порт' });
   }
 
   const isSocketIo = upstreamUrl.pathname.startsWith('/socket.io/');
@@ -218,7 +224,13 @@ hbproWebProxyRouter.all('/:host/*', async (req: Request, res: Response) => {
       if (location) {
         try {
           const resolved = new URL(location, upstreamUrl);
-          if (resolved.hostname === host && (resolved.protocol === 'http:' || resolved.protocol === 'https:')) {
+          if (
+            resolved.hostname === host &&
+            (resolved.protocol === 'http:' || resolved.protocol === 'https:') &&
+            (resolved.port === '' || resolved.port === '80' || resolved.port === '443') &&
+            resolved.username === '' &&
+            resolved.password === ''
+          ) {
             res.setHeader('Location', `${proxyPrefix}${resolved.pathname}${resolved.search}`);
             return res.status(upstreamRes.status).end();
           }

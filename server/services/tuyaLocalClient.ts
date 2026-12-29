@@ -210,12 +210,23 @@ function sendRawTcpCommand(
   command: number,
   payloadObj: Record<string, unknown>
 ): Promise<TuyaResponse> {
-  const { ip, port = 6668, localKey, version = '3.3', timeoutMs = 3500 } = params;
+  const { ip, port = 6668, localKey, version = '3.3' } = params;
+  const safeTimeoutMs = Number.isFinite(params.timeoutMs)
+    ? Math.max(500, Math.min(8000, Math.round(params.timeoutMs as number)))
+    : 3500;
+  const MAX_RX_BYTES = 64 * 1024;
 
   if (!isPrivateLanIpv4(ip)) {
     return Promise.resolve({
       success: false,
       error: 'Разрешены только локальные IP-адреса в сети Wi-Fi (192.168.x.x / 10.x.x.x / 172.16-31.x.x).'
+    });
+  }
+
+  if (port !== 6668) {
+    return Promise.resolve({
+      success: false,
+      error: 'Разрешён только штатный локальный порт Tuya (6668).'
     });
   }
 
@@ -265,9 +276,9 @@ function sendRawTcpCommand(
     const timer = setTimeout(() => {
       finish({
         success: false,
-        error: `Таймаут ожидания ответа от ${ip}:${port} (${timeoutMs} мс). Проверьте, что Easy Brew Connect включена и находится в одной сети Wi-Fi.`
+        error: `Таймаут ожидания ответа от ${ip}:${port} (${safeTimeoutMs} мс). Проверьте, что Easy Brew Connect включена и находится в одной сети Wi-Fi.`
       });
-    }, timeoutMs);
+    }, safeTimeoutMs);
 
     socket.on('error', (err) => {
       clearTimeout(timer);
@@ -278,6 +289,14 @@ function sendRawTcpCommand(
     });
 
     socket.on('data', (chunk) => {
+      if (rxBuffer.length + chunk.length > MAX_RX_BYTES) {
+        clearTimeout(timer);
+        finish({
+          success: false,
+          error: 'Ответ контроллера превышает допустимый размер буфера.'
+        });
+        return;
+      }
       rxBuffer = Buffer.concat([rxBuffer, chunk]);
       const decoded = decodeTuyaV33Packet(rxBuffer, localKey);
       if (decoded) {
