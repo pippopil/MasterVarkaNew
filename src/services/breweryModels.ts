@@ -130,50 +130,57 @@ export const RUSSIAN_MARKET_BREWERIES: BreweryModelSpec[] = [
   },
   {
     id: 'easybrew',
-    name: 'EasyBrew Wi-Fi Master (30/40/50/70л)',
-    shortName: 'EasyBrew',
-    manufacturer: 'EasyBrew / МирБир',
+    name: 'Easy Brew / EasyBrew Connect (30/40/50/70л)',
+    shortName: 'Easy Brew',
+    manufacturer: 'Easy Brew / МирБир',
     country: 'Россия / КНР',
-    marketShareRu: 'Самая продаваемая бюджетная сусловарня в РФ (~20%)',
-    description: 'Сусловарочные котлы EasyBrew с новым блоком автоматики Wi-Fi, сенсорным экраном, памятью на 10 рецептов и встроенным веб-сервером.',
-    defaultIp: '192.168.4.1',
-    defaultPort: 80,
-    defaultSsid: 'EasyBrew',
-    defaultPassword: 'easybrew123',
+    marketShareRu: 'Самая продаваемая сусловарня в РФ (~20%)',
+    description: 'Автоматическая пивоварня со съёмным чёрным 5-кнопочным пультом (+, −, Насос, ⚙, ⏻/⏯). Версия Easy Brew Connect работает через экосистему Tuya / Smart Life (локальный протокол TCP 6668), базовая версия без Wi-Fi поддерживается через встроенный «Пульт-ассистент S1–S9».',
+    defaultIp: '192.168.1.100',
+    defaultPort: 6668,
+    defaultSsid: 'Домашняя сеть Wi-Fi (2.4 ГГц)',
+    defaultPassword: '',
     defaultHeaterWatt: 2500,
     defaultBoilPowerPercent: 85,
-    protocols: ['http_rest'],
+    protocols: ['tuya_local'],
     endpoints: {
-      status: '/status',
-      control: '/cmd',
-      recipe: '/loadrecipe'
+      status: '/api/easybrew/status',
+      control: '/api/easybrew/control',
+      recipe: '/api/easybrew/load-recipe'
     },
     phoneConnectionGuide: {
-      apSsid: 'EasyBrew_XXXX',
-      apPassword: 'easybrew123 (или без пароля)',
-      defaultIp: '192.168.4.1',
+      apSsid: 'Домашняя сеть Wi-Fi 2.4 ГГц (Tuya / Smart Life)',
+      apPassword: 'Пароль вашего домашнего роутера',
+      defaultIp: '192.168.1.xxx:6668',
       androidTips: [
-        'Для перехода в режим точки доступа зажмите кнопку Settings на блоке EasyBrew на 5 секунд до появления символа AP на экране.',
-        'Подключитесь к сети EasyBrew_XXXX со смартфона.'
+        'Проверьте наличие значка Wi-Fi на чёрной панели Easy Brew. Если значка нет — это базовая модель без Wi-Fi: для неё в МастерВарке работает офлайн «Пульт-ассистент (5 кнопок)» со всеми паузами S1–S9, мощностью в Вт и звуковыми сигналами хмеля.',
+        'Для версии Easy Brew Connect: сначала привяжите пивоварню к сети 2.4 ГГц через приложение Smart Life / Tuya Smart (удерживайте кнопку ⚙ для входа в режим сопряжения), затем используйте автопоиск по локальной сети (UDP 6666/6667) в панели Easy Brew.'
       ],
       iosTips: [
-        'Подключитесь к сети EasyBrew в меню «Настройки -> Wi-Fi». Не закрывайте МастерВарку во время варки.'
+        'Убедитесь, что смартфон и пивоварня Easy Brew Connect находятся в одной локальной сети Wi-Fi 2.4 ГГц.',
+        'Для базовой модели без Wi-Fi выберите режим «Пульт-ассистент (5 кнопок)» — таймер и звуковой зуммер работают полностью офлайн.'
       ],
       steps: [
         {
           stepNumber: 1,
-          title: 'Активируйте режим AP на EasyBrew',
-          desc: 'Включите блок. Если сеть не видна, зажмите кнопку сопряжения/Settings на 5 секунд.'
+          title: 'Определите версию вашей Easy Brew',
+          desc: 'Включите чёрный 5-кнопочный пульт (+, −, Насос, ⚙, ⏻/⏯). Если при включении горит/мигает значок Wi-Fi — это Easy Brew Connect (Tuya). Если значка нет — базовая версия без радиомодуля.',
+          important: true
         },
         {
           stepNumber: 2,
-          title: 'Подключитесь со смартфона',
-          desc: 'Найдите сеть «EasyBrew_XXXX» и подключитесь к ней с паролем easybrew123.'
+          title: 'Базовая версия: «Пульт-ассистент (5 кнопок)»',
+          desc: 'Выберите любой рецепт в МастерВарке — приложение пересчитает его в шаги S1–S9 с точной мощностью (шаг 100 Вт), подсказками нажатия кнопок и живым таймером со звуком.'
         },
         {
           stepNumber: 3,
-          title: 'Подтвердите сопряжение в приложении',
-          desc: 'Нажмите кнопку «Проверить связь» в МастерВарке: температура и статус ТЭНа отобразятся в реальном времени.'
+          title: 'Connect (Wi-Fi): привязка к домашнему Wi-Fi 2.4 ГГц',
+          desc: 'Привяжите котёл через Smart Life / Tuya Smart, затем в МастерВарке нажмите «Найти Easy Brew в сети» и укажите Local Key (16 символов) и протокол 3.3 для прямого локального управления по TCP 6668.'
+        },
+        {
+          stepNumber: 4,
+          title: 'Проверьте карту DP-точек (при необходимости)',
+          desc: 'В прошивках 30/40/50/70 л номера DP могут отличаться. Откройте «Калибровка DP» в панели Easy Brew, чтобы сопоставить температуру, мощность и насос с реальным ответом устройства.'
         }
       ]
     }

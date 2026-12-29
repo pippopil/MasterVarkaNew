@@ -29,7 +29,7 @@ export interface BreweryModelSpec {
   defaultPassword?: string;
   defaultHeaterWatt: number;
   defaultBoilPowerPercent: number;
-  protocols: ('http_rest' | 'websocket' | 'rapt_cloud' | 'cbpi_api')[];
+  protocols: ('http_rest' | 'websocket' | 'rapt_cloud' | 'cbpi_api' | 'tuya_local')[];
   endpoints: {
     status: string;
     control?: string;
@@ -50,6 +50,29 @@ export interface BreweryModelSpec {
   };
 }
 
+export type EasyBrewVariant = 'connect_wifi' | 'standalone_5btn';
+
+export interface EasyBrewDpMap {
+  power: string;         // Вкл/выкл котла (boolean)
+  mode: string;          // Ручной/авто режим (enum/string/number)
+  targetTemp: string;    // Целевая температура (°C, с учётом tempScale)
+  currentTemp: string;   // Текущая температура (°C, с учётом tempScale)
+  heaterPower: string;   // Мощность ТЭНа (Вт или %)
+  pump: string;          // Насос циркуляции (boolean)
+  timer: string;         // Таймер паузы/кипа (мин)
+  status: string;        // Статус/ошибка (enum/string)
+  tempScale: 1 | 10;     // Множитель температуры (1 = 65 -> 65°C, 10 = 650 -> 65.0°C)
+  powerUnit: 'watt' | 'percent'; // Единицы измерения мощности в DP
+}
+
+export interface EasyBrewConnectionConfig {
+  variant: EasyBrewVariant;
+  deviceId?: string;
+  localKey?: string;
+  protocolVersion: '3.3' | '3.4' | '3.5';
+  dpMap: EasyBrewDpMap;
+}
+
 export interface UserBrewery {
   id: string;
   name: string;
@@ -68,6 +91,7 @@ export interface UserBrewery {
   tempSensorOffsetC: number;
   isDefault?: boolean;
   notes?: string;
+  easyBrewConfig?: EasyBrewConnectionConfig;
   createdAt: string;
   updatedAt: string;
 }

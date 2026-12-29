@@ -12,7 +12,7 @@ import { createProjectRouter } from './server/routes/project.js';
 import { historyRouter } from './server/routes/history.js';
 import { updatesRouter } from './server/routes/updates.js';
 import { uniholicRouter } from './server/routes/uniholic.js';
-import { hbproWebProxyRouter } from './server/routes/hbproWebProxy.js';
+import { easyBrewRouter } from './server/routes/easybrew.js';
 import { telegramRouter } from './server/routes/telegram.js';
 
 dotenv.config();
@@ -25,9 +25,6 @@ const portArgIndex = process.argv.indexOf('--port');
 const cliPort = portArgIndex !== -1 ? Number(process.argv[portArgIndex + 1]) : null;
 const isProd = process.env.NODE_ENV === 'production';
 const PORT = cliPort || (isProd && process.env.PORT ? Number(process.env.PORT) : 3000);
-
-// Same-origin HTTPS прокси для веб-пульта HBPro (*.hbpro.ru) — монтируем до express.json для Engine.IO text/plain
-app.use('/api/hbpro-web', hbproWebProxyRouter);
 
 // Безопасный лимит на JSON-пейлоад (5MB для поддержки BeerXML и изображений без риска переполнения памяти)
 app.use(express.json({ limit: '5mb' }));
@@ -68,6 +65,7 @@ app.use('/api/recipes', recipesRouter);
 app.use('/api/history', historyRouter);
 app.use('/api/updates', updatesRouter);
 app.use('/api/uniholic', uniholicRouter);
+app.use('/api/easybrew', easyBrewRouter);
 app.use('/api/telegram', telegramRouter);
 app.use('/api/project', createProjectRouter(__dirname));
 

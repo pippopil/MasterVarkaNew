@@ -18,17 +18,15 @@ import {
   Server,
   Smartphone,
   Trash2,
-  ExternalLink,
-  Globe
+  ExternalLink
 } from 'lucide-react';
-import { BreweryModelId, BreweryConnectionMode, UserBrewery } from '../types/breweryDevice';
+import { BreweryModelId, BreweryConnectionMode, EasyBrewVariant, UserBrewery } from '../types/breweryDevice';
 import {
   RUSSIAN_MARKET_BREWERIES,
   getBreweryModelSpec,
   probeBreweryConnection
 } from '../services/breweryModels';
-import { discoverAndReadBreweryTelemetry } from '../services/breweryLiveClient';
-import { parseBreweryAddress } from '../utils/breweryAddress';
+import { DEFAULT_EASY_BREW_CONFIG } from '../services/easyBrewService';
 
 interface Props {
   isOpen: boolean;
@@ -49,7 +47,7 @@ export const AddBreweryModal: React.FC<Props> = ({
 }) => {
   const [selectedModelId, setSelectedModelId] = useState<BreweryModelId>('uniholic');
   const [name, setName] = useState('');
-  const [connectionMode, setConnectionMode] = useState<BreweryConnectionMode>('ap');
+  const [connectionMode, setConnectionMode] = useState<BreweryConnectionMode>('simulator');
   const [ip, setIp] = useState('192.168.4.1');
   const [port, setPort] = useState(80);
   const [ssid, setSsid] = useState('Uniholic');
@@ -58,15 +56,16 @@ export const AddBreweryModal: React.FC<Props> = ({
   const [pumpWorkMinutes, setPumpWorkMinutes] = useState(14);
   const [pumpRestMinutes, setPumpRestMinutes] = useState(1);
   const [notes, setNotes] = useState('');
+  const [easyBrewVariant, setEasyBrewVariant] = useState<EasyBrewVariant>('standalone_5btn');
+  const [tuyaDeviceId, setTuyaDeviceId] = useState('');
+  const [tuyaLocalKey, setTuyaLocalKey] = useState('');
 
-  // Состояние проверки пинга и реального доступа к телеметрии
+  // Состояние проверки пинга
   const [isProbing, setIsProbing] = useState(false);
   const [probeResult, setProbeResult] = useState<{
-    status: 'telemetry_ok' | 'http_only' | 'simulator' | 'failed';
+    success: boolean;
     pingMs?: number;
-    tempC?: number;
-    endpoint?: string;
-    message: string;
+    error?: string;
   } | null>(null);
 
   const selectedSpec = getBreweryModelSpec(selectedModelId);
@@ -77,7 +76,7 @@ export const AddBreweryModal: React.FC<Props> = ({
       setSelectedModelId(editingBrewery.modelId);
       setName(editingBrewery.name);
       setConnectionMode(editingBrewery.connectionMode);
-      setIp(editingBrewery.webUrl || editingBrewery.ip);
+      setIp(editingBrewery.ip);
       setPort(editingBrewery.port);
       setSsid(editingBrewery.ssid || getBreweryModelSpec(editingBrewery.modelId).defaultSsid);
       setHeaterPowerWatt(editingBrewery.heaterPowerWatt);
@@ -85,11 +84,14 @@ export const AddBreweryModal: React.FC<Props> = ({
       setPumpWorkMinutes(editingBrewery.pumpWorkMinutes);
       setPumpRestMinutes(editingBrewery.pumpRestMinutes);
       setNotes(editingBrewery.notes || '');
+      setEasyBrewVariant(editingBrewery.easyBrewConfig?.variant || 'standalone_5btn');
+      setTuyaDeviceId(editingBrewery.easyBrewConfig?.deviceId || '');
+      setTuyaLocalKey(editingBrewery.easyBrewConfig?.localKey || '');
     } else {
       const defaultSpec = getBreweryModelSpec('uniholic');
       setSelectedModelId('uniholic');
       setName('Моя пивоварня (Юнихолик)');
-      setConnectionMode('ap');
+      setConnectionMode('simulator');
       setIp(defaultSpec.defaultIp);
       setPort(defaultSpec.defaultPort);
       setSsid(defaultSpec.defaultSsid);
@@ -98,6 +100,9 @@ export const AddBreweryModal: React.FC<Props> = ({
       setPumpWorkMinutes(14);
       setPumpRestMinutes(1);
       setNotes('');
+      setEasyBrewVariant('standalone_5btn');
+      setTuyaDeviceId('');
+      setTuyaLocalKey('');
     }
     setProbeResult(null);
   }, [editingBrewery, isOpen]);
@@ -115,57 +120,16 @@ export const AddBreweryModal: React.FC<Props> = ({
     setSsid(spec.defaultSsid);
     setHeaterPowerWatt(spec.defaultHeaterWatt);
     setBoilPowerPercent(spec.defaultBoilPowerPercent);
+    if (modelId === 'easybrew') {
+      setConnectionMode(easyBrewVariant === 'connect_wifi' ? 'sta' : 'simulator');
+    }
     setProbeResult(null);
   };
 
-  // Честная проверка связи и реального доступа к телеметрии контроллера
+  // Проверка связи
   const handleTestConnection = async () => {
     setIsProbing(true);
     setProbeResult(null);
-
-    if (connectionMode === 'simulator') {
-      setIsProbing(false);
-      setProbeResult({
-        status: 'simulator',
-        message: 'Выбран режим симулятора — проверка реальной автоматики не выполняется, команды на физический блок отправляться не будут.'
-      });
-      return;
-    }
-
-    const spec = getBreweryModelSpec(selectedModelId);
-    const syncRes = await discoverAndReadBreweryTelemetry(
-      ip,
-      Number(port) || spec.defaultPort || 80,
-      undefined,
-      3000,
-      spec.endpoints.status
-    );
-
-    if (syncRes.httpReachable && syncRes.telemetryOk && syncRes.telemetry) {
-      setIsProbing(false);
-      const tempText =
-        syncRes.telemetry.currentTempC !== undefined
-          ? ` Датчик: ${syncRes.telemetry.currentTempC.toFixed(1)}°C.`
-          : '';
-      setProbeResult({
-        status: 'telemetry_ok',
-        pingMs: syncRes.pingMs,
-        tempC: syncRes.telemetry.currentTempC,
-        endpoint: syncRes.detectedEndpoint,
-        message: `Доступ к автоматике получен! Телеметрия считана с ${syncRes.detectedEndpoint} (пинг ${syncRes.pingMs ?? 15} мс).${tempText}`
-      });
-      return;
-    }
-
-    if (syncRes.httpReachable && !syncRes.telemetryOk) {
-      setIsProbing(false);
-      setProbeResult({
-        status: 'http_only',
-        pingMs: syncRes.pingMs,
-        message: `Wi-Fi связь с ${ip}:${port} есть (${syncRes.pingMs ?? 20} мс), но API телеметрии этой прошивки не распознан. После сохранения используйте вкладку «Веб-пульт автоматики» или скопируйте «Диагностику API».`
-      });
-      return;
-    }
 
     const testBrewery: UserBrewery = {
       id: editingBrewery?.id || 'temp',
@@ -186,41 +150,24 @@ export const AddBreweryModal: React.FC<Props> = ({
 
     const res = await probeBreweryConnection(testBrewery);
     setIsProbing(false);
-    if (res.success) {
-      setProbeResult({
-        status: 'http_only',
-        pingMs: res.pingMs,
-        message: `IP ${ip}:${port} откликается по Wi-Fi (${res.pingMs ?? 20} мс), но прочитать параметры API не удалось (CORS или нестандартная прошивка). Доступ к датчикам пока не получен.`
-      });
-    } else {
-      setProbeResult({
-        status: 'failed',
-        message: `Блок не ответил: ${res.error || syncRes.error || 'нет связи по Wi-Fi'}`
-      });
-    }
+    setProbeResult({
+      success: res.success,
+      pingMs: res.pingMs,
+      error: res.error
+    });
   };
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
 
-    const parsedAddr = parseBreweryAddress(ip, Number(port) || 80);
-    const resolvedMode: BreweryConnectionMode =
-      connectionMode === 'simulator'
-        ? 'simulator'
-        : parsedAddr.valid && parsedAddr.isHbproCloud
-        ? 'hbpro_cloud'
-        : connectionMode;
-
     const savedBrewery: UserBrewery = {
       id: editingBrewery?.id || `brewery_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       name: name.trim(),
       modelId: selectedModelId,
-      connectionMode: resolvedMode,
-      ip: parsedAddr.valid && parsedAddr.isHbproCloud ? parsedAddr.fullUrl : ip.trim(),
-      port: parsedAddr.valid ? parsedAddr.port : Number(port) || 80,
-      webUrl: parsedAddr.valid ? parsedAddr.fullUrl : editingBrewery?.webUrl,
-      deviceMac: parsedAddr.hbproMac || editingBrewery?.deviceMac,
+      connectionMode,
+      ip: ip.trim(),
+      port: Number(port) || 80,
       ssid: ssid.trim(),
       heaterPowerWatt: Number(heaterPowerWatt) || 3000,
       boilPowerPercent: Number(boilPowerPercent) || 85,
@@ -229,6 +176,16 @@ export const AddBreweryModal: React.FC<Props> = ({
       tempSensorOffsetC: editingBrewery?.tempSensorOffsetC || 0,
       notes: notes.trim(),
       isDefault: editingBrewery?.isDefault || false,
+      ...(selectedModelId === 'easybrew'
+        ? {
+            easyBrewConfig: {
+              ...(editingBrewery?.easyBrewConfig ?? DEFAULT_EASY_BREW_CONFIG),
+              variant: easyBrewVariant,
+              deviceId: tuyaDeviceId.trim(),
+              localKey: tuyaLocalKey.trim()
+            }
+          }
+        : {}),
       createdAt: editingBrewery?.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -333,6 +290,70 @@ export const AddBreweryModal: React.FC<Props> = ({
             </div>
           </div>
 
+          {/* Специфичный блок выбора модификации Easy Brew */}
+          {selectedModelId === 'easybrew' && (
+            <div className="p-3.5 rounded-2xl bg-neutral-950 text-white border border-neutral-800 space-y-3">
+              <div className="text-xs font-black text-amber-300">
+                Выберите модификацию вашей Easy Brew:
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEasyBrewVariant('standalone_5btn');
+                    setConnectionMode('simulator');
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    easyBrewVariant === 'standalone_5btn'
+                      ? 'bg-amber-500/20 border-amber-400 text-white'
+                      : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:border-neutral-500'
+                  }`}
+                >
+                  <div className="font-black text-xs">Easy Brew (5 кнопок, без Wi-Fi)</div>
+                  <div className="text-[10px] text-neutral-400 mt-1">
+                    Чёрный пульт (+, −, Насос, ⚙, ⏻/⏯). Работает через «Пульт-ассистент S1–S9» со звуком и таймером офлайн.
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEasyBrewVariant('connect_wifi');
+                    setConnectionMode('sta');
+                    setPort(6668);
+                  }}
+                  className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                    easyBrewVariant === 'connect_wifi'
+                      ? 'bg-emerald-500/20 border-emerald-400 text-white'
+                      : 'bg-neutral-900 border-neutral-700 text-neutral-300 hover:border-neutral-500'
+                  }`}
+                >
+                  <div className="font-black text-xs">Easy Brew Connect (Wi-Fi / Tuya)</div>
+                  <div className="text-[10px] text-neutral-400 mt-1">
+                    Если на дисплее есть значок Wi-Fi. Локальное управление TCP 6668 (Smart Life / Tuya Smart).
+                  </div>
+                </button>
+              </div>
+              {easyBrewVariant === 'connect_wifi' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={tuyaDeviceId}
+                    onChange={(e) => setTuyaDeviceId(e.target.value)}
+                    placeholder="Tuya Device ID (можно найти сканером)"
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-1.5 text-xs font-mono text-white"
+                  />
+                  <input
+                    type="password"
+                    value={tuyaLocalKey}
+                    onChange={(e) => setTuyaLocalKey(e.target.value)}
+                    placeholder="Tuya Local Key (16 символов)"
+                    className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-1.5 text-xs font-mono text-white"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 2. Название пивоварни */}
           <div className="space-y-1.5">
             <label className="text-xs font-bold text-stone-700 dark:text-stone-300">
@@ -353,7 +374,7 @@ export const AddBreweryModal: React.FC<Props> = ({
             <label className="text-xs font-bold text-stone-700 dark:text-stone-300">
               Режим подключения со смартфона:
             </label>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               {[
                 {
                   id: 'ap',
@@ -364,18 +385,12 @@ export const AddBreweryModal: React.FC<Props> = ({
                 {
                   id: 'sta',
                   label: 'Домашняя сеть (STA)',
-                  desc: 'Локальный IP через домашний роутер',
+                  desc: 'Через домашний Wi-Fi роутер',
                   icon: Server
                 },
                 {
-                  id: 'hbpro_cloud',
-                  label: 'QR / Облако HBPro',
-                  desc: 'Ссылка с QR (01.hbpro.ru/device/...)',
-                  icon: Globe
-                },
-                {
                   id: 'simulator',
-                  label: 'Симулятор (демо)',
+                  label: 'Интерактивный симулятор',
                   desc: 'Безопасный тест без физ. котла',
                   icon: Radio
                 }
@@ -389,11 +404,6 @@ export const AddBreweryModal: React.FC<Props> = ({
                     if (m === 'ap') {
                       setIp(selectedSpec.defaultIp);
                       setPort(selectedSpec.defaultPort);
-                    } else if (m === 'hbpro_cloud') {
-                      if (!ip.includes('hbpro.ru')) {
-                        setIp('http://01.hbpro.ru/device/');
-                      }
-                      setPort(80);
                     }
                   }}
                   className={`p-3 rounded-2xl border text-left transition-all cursor-pointer ${
@@ -403,7 +413,7 @@ export const AddBreweryModal: React.FC<Props> = ({
                   }`}
                 >
                   <div className="flex items-center gap-2 font-bold text-xs">
-                    <mode.icon className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <mode.icon className="w-3.5 h-3.5 text-amber-500" />
                     <span>{mode.label}</span>
                   </div>
                   <div className="text-[11px] text-stone-500 mt-1 leading-snug">
@@ -414,26 +424,18 @@ export const AddBreweryModal: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* 4. Сетевые настройки (IP / URL QR, Порт, SSID) */}
+          {/* 4. Сетевые настройки (IP, Порт, SSID) */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="space-y-1">
               <label className="text-[11px] font-bold text-stone-600 dark:text-stone-400">
-                IP-адрес, Хост или QR-ссылка HBPro:
+                IP-адрес / Хост:
               </label>
               <input
                 type="text"
                 required
                 value={ip}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setIp(val);
-                  const parsed = parseBreweryAddress(val, port);
-                  if (parsed.valid && parsed.isHbproCloud && connectionMode !== 'hbpro_cloud') {
-                    setConnectionMode('hbpro_cloud');
-                    setPort(80);
-                  }
-                }}
-                placeholder="192.168.4.1 или http://01.hbpro.ru/device/..."
+                onChange={(e) => setIp(e.target.value)}
+                placeholder="192.168.4.1"
                 className="w-full bg-stone-50 dark:bg-stone-800 border border-stone-300 dark:border-stone-700 rounded-xl px-3 py-1.5 text-xs font-mono font-bold text-stone-900 dark:text-white"
               />
             </div>
@@ -548,26 +550,23 @@ export const AddBreweryModal: React.FC<Props> = ({
           {probeResult && (
             <div
               className={`p-3 rounded-2xl border text-xs font-medium animate-in fade-in ${
-                probeResult.status === 'telemetry_ok'
+                probeResult.success
                   ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                  : probeResult.status === 'http_only'
-                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200'
-                  : probeResult.status === 'simulator'
-                  ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200'
                   : 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-800 dark:text-red-200'
               }`}
             >
-              <div className="flex items-start gap-2 font-bold">
-                {probeResult.status === 'telemetry_ok' ? (
-                  <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                ) : probeResult.status === 'http_only' ? (
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                ) : probeResult.status === 'simulator' ? (
-                  <Radio className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+              <div className="flex items-center gap-2 font-bold">
+                {probeResult.success ? (
+                  <>
+                    <Check className="w-4 h-4 text-emerald-600" />
+                    <span>Связь установлена успешно! Пинг: {probeResult.pingMs} мс</span>
+                  </>
                 ) : (
-                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <>
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                    <span>Блок не ответил: {probeResult.error}</span>
+                  </>
                 )}
-                <span className="leading-snug">{probeResult.message}</span>
               </div>
             </div>
           )}
